@@ -3,6 +3,16 @@
 Navigate VHDL, Verilog and SystemVerilog using a self-contained Wasm extension. VTCode
 API 3 runs the index in a background worker. No external HDL tool is required.
 
+## Install
+
+In VTCode 0.12.0 or newer, open **Extensions**, find **RTL Navigator** under
+**Marketplace**, and choose **Install**. Open a design folder and select a
+VHDL, Verilog or SystemVerilog file. Ctrl+click a symbol to jump to its
+definition, or right-click a signal and choose **Open signal graph**.
+
+If you previously installed a local build, move it out of the extensions
+folder before installing the marketplace version.
+
 ## Choose a view
 
 Open **◈ RTL Navigator**. The first row chooses a task. The next row shows
