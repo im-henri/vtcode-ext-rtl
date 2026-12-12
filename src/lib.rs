@@ -189,22 +189,35 @@ impl Navigator {
             None
         };
         let native = self.docs.get(from).is_some_and(|d| d.vhdl.is_some());
-        candidates
-            .iter()
-            .filter_map(|uri| {
-                let doc = self.docs.get(uri)?;
-                let decl = &doc.decls[doc.lookup(0, name, native)?];
-                Some(Symbol { uri, doc, decl })
-            })
-            .max_by_key(|s| {
-                (
-                    included == Some(s.uri),
-                    !s.arch_only(),
-                    affinity(from, s.uri),
-                    native == s.doc.vhdl.is_some(),
-                    s.uri,
-                )
-            })
+        let mut best = None;
+        let mut ambiguous = false;
+        for uri in candidates {
+            let doc = &self.docs[uri];
+            let Some(index) = doc.lookup(0, name, native) else {
+                continue;
+            };
+            let decl = &doc.decls[index];
+            let symbol = Symbol { uri, doc, decl };
+            let rank = (
+                included == Some(symbol.uri),
+                !symbol.arch_only(),
+                affinity(from, uri),
+                native == doc.vhdl.is_some(),
+            );
+            match best {
+                Some((score, _)) if rank < score => continue,
+                Some((score, _)) if rank == score => {
+                    // Without a project list, sibling builds can export the same
+                    // unit. A lexical path tie-break would invent port widths.
+                    ambiguous = true;
+                }
+                _ => {
+                    best = Some((rank, symbol));
+                    ambiguous = false;
+                }
+            }
+        }
+        best.filter(|_| !ambiguous).map(|(_, symbol)| symbol)
     }
 
     fn member<'a>(&'a self, from: &str, ty: &str, name: &str) -> Option<Symbol<'a>> {

@@ -13,6 +13,38 @@ definition, or right-click a signal and choose **Open signal graph**.
 If you previously installed a local build, move it out of the extensions
 folder before installing the marketplace version.
 
+## Choose the files in a design
+
+**Using VTCode 0.12.0?** Open the individual design folder as your workspace
+to isolate it. This release of VTCode indexes the workspace and has no
+source selector. RTL Navigator 0.8.1 still leaves equally ranked definitions
+unresolved to avoid showing port widths from the wrong module.
+
+### VTCode builds with source selection
+
+The **Folder** row in RTL Navigator shows the active source folder and
+file count. Open the top level first. The navigator includes sources in
+that folder and its subfolders, so following an instance into a subfolder
+keeps the parent available. Opening an unrelated design switches to its
+folder. Unsaved changes in the active design take precedence over disk.
+
+Click this row or press **Alt+S** with the sidebar focused to change sources.
+
+- Choose a parent folder if the design spans sibling directories.
+- Choose a **List** to restrict navigation to a specific set of files.
+  The row then shows **List** and the selected filename. Lists are optional
+  and only used when selected. Choose a folder again to leave list mode.
+- Select the checked entry to refresh it. The row flags partial results and
+  skipped files. Selections last for the current session.
+
+The menu finds `.f`, `.F`, `.flist` and `.files` files in the current folder
+and its parents up to the workspace root. Include the active file and use one
+source path per line, absolute inside the workspace or relative to the list.
+Compiler switches and nested lists are not expanded. For a copied design,
+an absolute list can be rebased when the active file and its design folder
+uniquely identify the old root. The host never reads sources outside the
+workspace from a list.
+
 ## Choose a view
 
 Open **◈ RTL Navigator**. The first row chooses a task. The next row shows
@@ -321,11 +353,11 @@ single-edge processes. Other forms such as `clk'event` require manual review.
 This is a navigation index. It tokenizes source, tracks common scopes, and
 binds declarations and named connections. It does not
 elaborate a design, evaluate conditional compilation, expand macros, interpret
-file lists, or run simulation or lint. Complex generate scopes, interfaces,
+compiler flags, or run simulation or lint. Complex generate scopes, interfaces,
 package imports and computed types can be ambiguous. A literal include first
 uses its relative path, then a suffix match among indexed files. Duplicate
-symbols prefer explicit includes and nearby directories. Open a single design
-as the workspace for projects with unrelated copies of the same modules.
+symbols prefer explicit includes and nearby directories. If definitions tie,
+narrow the source folder or choose a list that includes just one copy.
 
 VTCode supplies matching local workspace files and UTF-8 deltas for live edits.
 Hidden and common build directories are skipped. The host limits scanning to

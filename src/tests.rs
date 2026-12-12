@@ -1726,6 +1726,40 @@ fn visible_hints(n: &Navigator, uri: &str) -> Value {
 }
 
 #[test]
+fn unrelated_decoders_do_not_supply_a_guess_when_designs_tie() {
+    let remote = ["file:///ws/a/Decoder.sv", "file:///ws/b/Decoder.sv"];
+    for order in [remote, [remote[1], remote[0]]] {
+        let mut n = Navigator::default();
+        add(
+            &mut n,
+            TOP,
+            "module top; Decoder u(.instr(bus), .kill(k)); endmodule",
+        );
+        for uri in order {
+            add(&mut n, uri, "module Decoder(input [31:0] instr); endmodule");
+        }
+        assert!(n.global(TOP, "Decoder").is_none());
+        assert_eq!(visible_hints(&n, TOP), json!([]));
+        let local = "file:///ws/core/control/Decoder.sv";
+        add(
+            &mut n,
+            local,
+            "module Decoder(input [191:0] instr, input kill); endmodule",
+        );
+        assert_eq!(n.global(TOP, "Decoder").unwrap().uri, local);
+        assert_eq!(
+            visible_hints(&n, TOP)[0]["label"],
+            "→ in · 192b  instr  │  → in · 1b  kill"
+        );
+        n.request(
+            "textDocument/didClose",
+            &json!({"textDocument":{"uri":local}}),
+        );
+        assert_eq!(visible_hints(&n, TOP), json!([]));
+    }
+}
+
+#[test]
 fn compact_port_hints_and_hover_show_both_sides_without_guessing() {
     let mut n = Navigator::default();
     add(

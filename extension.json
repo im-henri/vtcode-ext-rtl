@@ -1,7 +1,7 @@
 {
   "id": "vtcode.rtl",
   "name": "RTL Navigator",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "repository": "https://github.com/im-henri/vtcode-ext-rtl",
   "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
@@ -9,7 +9,8 @@
   "languageServer": {
     "language": "rtl",
     "filePatterns": ["*.v", "*.sv", "*.vh", "*.svh", "*.V", "*.SV", "*.VH", "*.SVH", "*.vhd", "*.vhdl", "*.VHD", "*.VHDL", "*.vho", "*.vht", "*.VHO", "*.VHT"],
-    "workspaceFiles": true
+    "workspaceFiles": true,
+    "sourceScope": { "fileListPatterns": ["*.f", "*.F", "*.flist", "*.files"] }
   },
   "editorContextMenu": [
     { "title": "Show signal uses or instance ports", "when": "word", "action": { "view": "trace" } },
