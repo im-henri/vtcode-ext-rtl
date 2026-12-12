@@ -39,6 +39,21 @@ impl Span {
     pub(super) fn valid(self, slice: Self) -> bool {
         self.contains(slice) && (slice.0 == slice.1 || (self.0 < self.1) == (slice.0 < slice.1))
     }
+    pub(super) fn label_for(self, d: &Document) -> String {
+        if d.vhdl.is_none() {
+            return self.label();
+        }
+        if self.0 == self.1 {
+            format!("({})", self.0)
+        } else {
+            format!(
+                "({} {} {})",
+                self.0,
+                if self.0 > self.1 { "downto" } else { "to" },
+                self.1
+            )
+        }
+    }
     pub(super) fn label(self) -> String {
         if self.0 == self.1 {
             format!("[{}]", self.0)
@@ -75,12 +90,27 @@ fn decimal(s: &str) -> Option<u32> {
 }
 
 impl Document {
+    pub(super) fn select_open(&self, i: usize) -> bool {
+        self.text(i) == if self.vhdl.is_some() { "(" } else { "[" }
+    }
     // Return the span and the token immediately after the brackets.
     pub(super) fn select(&self, name: usize) -> Option<(Span, usize)> {
-        if self.text(name + 1) != "[" {
+        if !self.select_open(name + 1) {
             return None;
         }
         let a = decimal(self.text(name + 2))?;
+        if self.vhdl.is_some() {
+            let op = self.text(name + 3);
+            return if op == ")" {
+                Some((Span(a, a), name + 4))
+            } else if (op.eq_ignore_ascii_case("downto") || op.eq_ignore_ascii_case("to"))
+                && self.text(name + 5) == ")"
+            {
+                Some((Span(a, decimal(self.text(name + 4))?), name + 6))
+            } else {
+                None
+            };
+        }
         match self.text(name + 3) {
             "]" => Some((Span(a, a), name + 4)),
             ":" if self.text(name + 5) == "]" => {
@@ -95,6 +125,28 @@ impl Document {
             || self.text(d.name + 1) == "["
         {
             return None;
+        }
+        if let Some(port) = self.inherited(d) {
+            return port.span;
+        }
+        if let Some(v) = &self.vhdl {
+            let mut ty = *v.declarations.get(&d.name)? + 1;
+            if matches!(
+                self.text(ty).to_ascii_lowercase().as_str(),
+                "in" | "out" | "inout" | "buffer" | "linkage"
+            ) {
+                ty += 1;
+            }
+            while self.text(ty + 1) == "." {
+                ty += 2;
+            }
+            return match self.text(ty).to_ascii_lowercase().as_str() {
+                "std_logic" | "std_ulogic" | "bit" | "boolean" => Some(Span(0, 0)),
+                "std_logic_vector" | "std_ulogic_vector" | "bit_vector" | "signed" | "unsigned" => {
+                    self.select(ty).map(|p| p.0)
+                }
+                _ => None,
+            };
         }
         let mut i = d.prefix;
         while i < d.first_name
@@ -125,11 +177,11 @@ impl Document {
 
     pub(super) fn selected(&self, i: usize) -> Option<(&Decl, Span, Span)> {
         let (part, end) = self.select(i)?;
-        if self.text(end) == "[" || (i > 0 && self.text(i - 1) == ".") {
+        if self.select_open(end) || (i > 0 && self.text(i - 1) == ".") {
             return None;
         }
         let d = &self.decls[self.local(self.scope_at[i], self.text(i))?];
-        if d.name == i {
+        if d.name == i && self.inherited(d).is_none() {
             return None;
         }
         Some((d, self.packed(d)?, part))
@@ -139,8 +191,34 @@ impl Document {
         if let Some(net) = self.simple_net(port) {
             return Some(self.packed(net)?.len());
         }
-        let name = port + 2;
-        if self.text(port + 1) != "(" || self.text(self.select(name)?.1) != ")" {
+        let (name, end) = self.association(port)?;
+        if end == name + 1 {
+            let literal = self.text(name);
+            if self.vhdl.is_some() {
+                if literal.len() == 3 && literal.starts_with('\'') && literal.ends_with('\'') {
+                    return Some(1);
+                }
+                let data = literal.strip_prefix('"')?.strip_suffix('"')?;
+                if !data.is_empty()
+                    && data.bytes().all(|c| {
+                        matches!(
+                            c.to_ascii_uppercase(),
+                            b'0' | b'1' | b'U' | b'X' | b'Z' | b'W' | b'L' | b'H' | b'-'
+                        )
+                    })
+                {
+                    return Some(data.len() as u64);
+                }
+            } else if let Some((size, digits)) = literal.split_once('\'') {
+                let digits = digits.trim_start_matches(['s', 'S']);
+                if digits.len() > 1 && digits.starts_with(['b', 'B', 'o', 'O', 'd', 'D', 'h', 'H'])
+                {
+                    return decimal(size).filter(|&w| w > 0).map(u64::from);
+                }
+            }
+            return None;
+        }
+        if self.select(name)?.1 != end {
             return None;
         }
         let (_, whole, part) = self.selected(name)?;
@@ -150,7 +228,7 @@ impl Document {
     pub(super) fn select_warnings(&self, uri: &str) -> Vec<Row> {
         let mut items = Vec::new();
         for i in 1..self.tokens.len() {
-            if self.text(i) != "[" {
+            if !self.select_open(i) {
                 continue;
             }
             let name = i - 1;
@@ -159,8 +237,8 @@ impl Document {
             {
                 let mut r = row(
                     "warning",
-                    format!("{}{}", self.text(name), part.label()),
-                    format!("in {}", whole.label()),
+                    format!("{}{}", self.text(name), part.label_for(self)),
+                    format!("in {}", whole.label_for(self)),
                     Some(location(uri, self, name)),
                 );
                 r.actions
@@ -180,7 +258,7 @@ impl Document {
         for l in (start.saturating_sub(12)..start).rev() {
             let Some(comment) = self.source[self.lines[l]..self.lines[l + 1]]
                 .trim()
-                .strip_prefix("//")
+                .strip_prefix(if self.vhdl.is_some() { "--" } else { "//" })
                 .filter(|s| !s.trim().is_empty())
             else {
                 break;
@@ -244,7 +322,7 @@ impl Driver<'_> {
             .signal
             .doc
             .select(self.lhs)
-            .map(|s| s.0.label())
+            .map(|s| s.0.label_for(self.signal.doc))
             .unwrap_or_default();
         format!("{}{suffix}", self.signal.name())
     }
@@ -323,7 +401,7 @@ impl<'a> Lens<'a> {
         via: Option<usize>,
     ) {
         let d = s.doc;
-        for &i in d.uses.get(s.name()).into_iter().flatten() {
+        for &i in d.hits(s.name()).into_iter().flatten() {
             if self.drivers.len() >= 512 || self.budget == 0 {
                 self.uncertain = true;
                 return;
@@ -336,10 +414,10 @@ impl<'a> Lens<'a> {
                 continue;
             }
             let implicit = d.implicit_net(i).is_some();
-            if i > 0 && d.text(i - 1) == "." && !implicit {
+            if (d.connections.contains_key(&i) || (i > 0 && d.text(i - 1) == ".")) && !implicit {
                 continue;
             }
-            let (part, op) = if d.text(i + 1) == "[" {
+            let (part, op) = if d.select_open(i + 1) {
                 let Some(sel) = d.select(i) else {
                     if d.assignment(i) {
                         self.uncertain = true;
@@ -370,11 +448,7 @@ impl<'a> Lens<'a> {
             // an unambiguous bit mapping. Resolve one module boundary.
             let port = if implicit {
                 i
-            } else if i >= 2
-                && d.text(i - 1) == "("
-                && d.text(op) == ")"
-                && d.connections.contains_key(&(i - 2))
-            {
+            } else if i >= 2 && d.association(i - 2) == Some((i, op)) {
                 i - 2
             } else {
                 continue;
@@ -405,19 +479,23 @@ impl<'a> Lens<'a> {
         }
     }
     fn name(&self) -> String {
-        format!("{}{}", self.signal.name(), self.part.label())
+        format!(
+            "{}{}",
+            self.signal.name(),
+            self.part.label_for(self.signal.doc)
+        )
     }
-    fn hover(&self) -> Value {
+    fn hover(&self, n: &Navigator, i: usize) -> Value {
         let s = self.signal;
-        let mut hover = s.hover();
+        let mut hover = n.symbol_hover(s.uri, s.doc, i, s);
         let mut extra = Vec::new();
         if !self.whole.valid(self.part) {
             extra.push((
                 "warning",
                 format!(
                     "Invalid select {} for {}",
-                    self.part.label(),
-                    self.whole.label()
+                    self.part.label_for(self.signal.doc),
+                    self.whole.label_for(self.signal.doc)
                 ),
             ));
         } else {
@@ -431,7 +509,9 @@ impl<'a> Lens<'a> {
                 ),
             ));
             if let Some(hit) = self.exact() {
-                hit.signal.clock_hover(&mut hover);
+                if !std::ptr::eq(hit.signal.decl, s.decl) {
+                    hit.signal.clock_hover(&mut hover);
+                }
                 let doc = hit.signal.doc;
                 extra.push((
                     "write",
@@ -474,8 +554,7 @@ impl<'a> Lens<'a> {
     fn occurrences(&self) -> impl Iterator<Item = (usize, Span, usize)> {
         let s = self.signal;
         let d = s.doc;
-        d.uses
-            .get(s.name())
+        d.hits(s.name())
             .into_iter()
             .flatten()
             .take(24_000)
@@ -483,11 +562,12 @@ impl<'a> Lens<'a> {
                 if !d
                     .local(d.scope_at[i], s.name())
                     .is_some_and(|idx| std::ptr::eq(&d.decls[idx], s.decl))
-                    || (i > 0 && d.text(i - 1) == "." && d.implicit_net(i).is_none())
+                    || ((d.connections.contains_key(&i) || (i > 0 && d.text(i - 1) == "."))
+                        && d.implicit_net(i).is_none())
                 {
                     return None;
                 }
-                let (span, end) = if d.text(i + 1) == "[" {
+                let (span, end) = if d.select_open(i + 1) {
                     d.select(i)?
                 } else {
                     (self.whole, i + 1)
@@ -543,7 +623,7 @@ impl<'a> Lens<'a> {
         if !self.whole.valid(self.part) {
             rows.push(row(
                 "warning",
-                format!("Invalid for {}", self.whole.label()),
+                format!("Invalid for {}", self.whole.label_for(self.signal.doc)),
                 "declaration",
                 Some(s.location()),
             ));
@@ -665,7 +745,7 @@ impl Navigator {
         params: &Value,
     ) -> Option<Value> {
         for i in (at.saturating_sub(5)..=at).rev() {
-            if d.text(i + 1) != "[" || !syntax::identifier(d.text(i)) {
+            if !d.select_open(i + 1) || !syntax::identifier(d.text(i)) {
                 continue;
             }
             let Some((decl, whole, part)) = d.selected(i) else {
@@ -692,7 +772,7 @@ impl Navigator {
                     .exact()
                     .filter(|hit| hit.signal.uri != uri || hit.lhs != i)
                     .map_or_else(|| s.location(), Driver::loc),
-                "textDocument/hover" => lens.hover(),
+                "textDocument/hover" => lens.hover(self, i),
                 _ if highlights || refs => lens.references(
                     highlights,
                     params["context"]["includeDeclaration"]
@@ -738,7 +818,10 @@ impl Navigator {
                 .or_else(|| notes.last().map(String::as_str))
                 .map(str::to_owned)
                 .unwrap_or_else(|| hit.expression());
-            rows.push(hit.entry(format!("{} {caption}", hit.bits.label()), copy_limit));
+            rows.push(hit.entry(
+                format!("{} {caption}", hit.bits.label_for(s.doc)),
+                copy_limit,
+            ));
         }
         if lens.uncertain {
             rows.push(row("info", "Partial driver list", "", None));

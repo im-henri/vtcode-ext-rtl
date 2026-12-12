@@ -30,7 +30,7 @@ impl Workspace {
             let d = &n.docs[uri];
             for &ty in d.types.keys() {
                 parents
-                    .entry(d.text(ty).into())
+                    .entry(d.text(ty).to_ascii_lowercase())
                     .or_default()
                     .push(Frame(file, ty));
             }
@@ -81,7 +81,7 @@ impl Document {
     fn alias_slice(&self, at: &Node, e: &flow::Edge, upstream: bool) -> Option<Span> {
         let selected = at.bits?;
         let end = |i: usize| {
-            if self.text(i + 1) == "[" {
+            if self.select_open(i + 1) {
                 self.select(i).map(|p| p.1)
             } else {
                 Some(i + 1)
@@ -90,7 +90,7 @@ impl Document {
         let op = end(e.lhs)?;
         let rhs = match self.text(op) {
             "=" => op + 1,
-            "<" if self.text(op + 1) == "=" => op + 2,
+            "<" | ":" if self.text(op + 1) == "=" => op + 2,
             _ => return None,
         };
         if rhs != e.rhs || !matches!(self.text(end(e.rhs)?), ";" | ",") {
@@ -102,7 +102,7 @@ impl Document {
             (e.rhs, e.lhs)
         };
         let operand = |token, decl: usize| {
-            if self.text(token + 1) == "[" {
+            if self.select_open(token + 1) {
                 self.slice(token)
             } else {
                 self.packed(&self.decls[decl])
@@ -120,19 +120,10 @@ impl Document {
             ports.sort_unstable_by_key(|(i, _)| **i);
             let mut budget = 200_000usize;
             'ports: for (&port, &ty) in ports {
-                let inst = &self.decls[self.types[&ty]];
-                if port < inst.name {
+                if self.is_param(ty, port) {
                     continue;
                 }
-                let (begin, end) = if self.text(port + 1) == "(" {
-                    let close = self.after(port + 1).saturating_sub(1);
-                    if self.text(close) != ")" {
-                        continue;
-                    }
-                    (port + 2, close)
-                } else if self.implicit_net(port).is_some() {
-                    (port, port + 1)
-                } else {
+                let Some((begin, end)) = self.association(port) else {
                     continue;
                 };
                 for token in begin..end {
@@ -147,7 +138,7 @@ impl Document {
                     if let Some(decl) = self.local(self.scope_at[token], self.text(token))
                         && flow::net(&self.decls[decl])
                     {
-                        let after = if self.text(token + 1) == "[" {
+                        let after = if self.select_open(token + 1) {
                             self.after(token + 1)
                         } else {
                             token + 1
@@ -210,7 +201,7 @@ struct Route {
 impl Node {
     fn accepts(&self, d: &Document, token: usize) -> bool {
         self.bits.is_none_or(|part| {
-            d.text(token + 1) != "[" || d.slice(token).is_some_and(|s| part.overlaps(s))
+            !d.select_open(token + 1) || d.slice(token).is_some_and(|s| part.overlaps(s))
         })
     }
     fn local(&self, decl: usize, bits: Option<Span>) -> Self {
@@ -237,7 +228,7 @@ impl Node {
         format!(
             "{}{}",
             s.name(),
-            self.bits.map(Span::label).unwrap_or_default()
+            self.bits.map(|b| b.label_for(s.doc)).unwrap_or_default()
         )
     }
     fn width(&self, s: Symbol<'_>) -> String {
@@ -361,7 +352,7 @@ impl<'a> Neighbours<'a> {
         }
         // Literal assignments have no RHS identifier, but are still useful
         // source locations, particularly for reset values and constant ties.
-        for &i in d.uses.get(s.name()).into_iter().flatten().take(24_000) {
+        for &i in d.hits(s.name()).into_iter().flatten().take(24_000) {
             if d.local(d.scope_at[i], s.name()) != Some(at.decl)
                 || !d.assignment(i)
                 || !at.accepts(d, i)
@@ -432,6 +423,7 @@ impl<'a> Neighbours<'a> {
             if !matches!(p.decl.kind, "input" | "output" | "inout") {
                 continue;
             }
+            let p = n.implementation(p);
             let Some(file) = w.id(p.uri) else {
                 continue;
             };
@@ -489,18 +481,15 @@ impl<'a> Neighbours<'a> {
         };
         let frames = match at.path.last() {
             Some(frame) => std::slice::from_ref(frame),
-            None => w.parents.get(owner).map_or(&[][..], Vec::as_slice),
+            None => w
+                .parents
+                .get(&owner.to_ascii_lowercase())
+                .map_or(&[][..], Vec::as_slice),
         };
         for &Frame(file, ty) in frames.iter().take(2048) {
             let Some((uri, d)) = w.file(n, file) else {
                 continue;
             };
-            if !n
-                .member(uri, d.text(ty), s.name())
-                .is_some_and(|p| std::ptr::eq(p.decl, s.decl))
-            {
-                continue;
-            }
             let inst = &d.decls[d.types[&ty]];
             for b in d
                 .wiring()
@@ -508,7 +497,11 @@ impl<'a> Neighbours<'a> {
                 .get(&ty)
                 .into_iter()
                 .flatten()
-                .filter(|b| d.text(b.port) == s.name())
+                .filter(|b| {
+                    d.text(b.port).eq_ignore_ascii_case(s.name())
+                        && n.member(uri, d.text(ty), d.text(b.port))
+                            .is_some_and(|p| std::ptr::eq(n.implementation(p).decl, s.decl))
+                })
             {
                 let mut path = at.path.clone();
                 path.pop();
@@ -639,7 +632,13 @@ impl<'a> Browser<'a> {
         } else if cycle {
             "loop".into()
         } else if !link.detail.is_empty() {
-            link.detail.into()
+            if matches!(link.kind, "input" | "output")
+                && (target.doc.vhdl.is_some() || link.site.1.vhdl.is_some())
+            {
+                format!("{} · {}", target.dialect(), link.detail)
+            } else {
+                link.detail.into()
+            }
         } else if link.kind == "register" {
             format!("<= {}", link.to.width(target))
         } else {
@@ -752,7 +751,12 @@ impl<'a> Browser<'a> {
         let module = s.doc.scopes[s.decl.scope]
             .owner
             .map(|m| location(s.uri, s.doc, s.doc.decls[m].name));
-        let mut owner_row = row("module", instance, s.decl.kind, module);
+        let mut owner_row = row(
+            "module",
+            instance,
+            format!("{} · {}", s.dialect(), s.kind_name()),
+            module,
+        );
         if let Some(&Frame(file, ty)) = at.path.last() {
             let (uri, parent) = self.w.file(self.n, file)?;
             owner_row.kind = "instance".into();
@@ -842,7 +846,7 @@ impl Navigator {
                 break;
             }
         }
-        let s = self.resolve(uri, d, token)?;
+        let s = self.implementation(self.resolve(uri, d, token)?);
         if !flow::net(s.decl) {
             return None;
         }

@@ -1,4 +1,4 @@
 /target/
-/verilog.wasm
+/rtl.wasm
 /dist/
 .vtcode/

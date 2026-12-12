@@ -29,6 +29,7 @@ pub struct Scope {
 
 #[derive(Default)]
 pub struct Document {
+    pub(super) vhdl: Option<Box<super::vhdl::Data>>,
     pub source: String,
     pub tokens: Vec<Token>,
     pub lines: Vec<usize>,
@@ -276,9 +277,10 @@ impl Document {
     }
 
     pub fn local(&self, mut scope: usize, name: &str) -> Option<usize> {
+        let name = self.key(name);
         loop {
             let item = &self.scopes[scope];
-            if let Some(&decl) = item.symbols.get(name) {
+            if let Some(&decl) = item.symbols.get(name.as_ref()) {
                 return Some(decl);
             }
             if scope == 0 {
@@ -289,8 +291,33 @@ impl Document {
     }
 
     pub fn signature(&self, decl: &Decl) -> String {
+        if let Some(&ty) = self
+            .vhdl
+            .as_ref()
+            .and_then(|v| v.enumerations.get(&decl.name))
+        {
+            return format!("{} : {}", self.text(decl.name), self.text(ty));
+        }
+        if let Some(port) = self.inherited(decl) {
+            return port.signature.clone();
+        }
         let start = self.tokens[decl.prefix].start;
         let end = self.tokens[decl.end].end;
+        if let Some(&colon) = self
+            .vhdl
+            .as_ref()
+            .and_then(|v| v.declarations.get(&decl.name))
+        {
+            let tail = self.source[self.tokens[colon].start..end]
+                .chars()
+                .take(180)
+                .collect::<String>();
+            return format!(
+                "{} {}",
+                self.text(decl.name),
+                tail.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
         // Preserve the type but skip prior declarators and their initializers.
         let prefix = &self.source[start..self.tokens[decl.first_name].start];
         let value = &self.source[self.tokens[decl.name].start..end];
@@ -304,7 +331,7 @@ impl Document {
             .join(" ")
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         scope: usize,
         kind: &'static str,
@@ -313,7 +340,7 @@ impl Document {
         end: usize,
     ) -> usize {
         let index = self.decls.len();
-        let key = self.text(name).to_owned();
+        let key = self.key(self.text(name)).into_owned();
         self.scopes[scope].symbols.insert(key, index);
         self.decls.push(Decl {
             name,

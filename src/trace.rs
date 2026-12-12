@@ -34,6 +34,9 @@ impl Document {
     }
 
     pub(super) fn assignment(&self, i: usize) -> bool {
+        if let Some(v) = &self.vhdl {
+            return v.assignments.contains(&i);
+        }
         let mut next = i + 1;
         while self.text(next) == "[" {
             next = self.after(next);
@@ -54,21 +57,20 @@ impl Document {
         }
     }
 
-    fn binding(&self, port: usize) -> &str {
-        if self.text(port + 1) != "(" {
-            return self.text(port);
-        }
-        let end = self.after(port + 1).saturating_sub(1);
-        if self.text(end) != ")" {
+    pub(super) fn binding(&self, port: usize) -> &str {
+        let Some((i, end)) = self.association(port) else {
+            return "";
+        };
+        if i >= end || (self.vhdl.is_some() && self.text(i).eq_ignore_ascii_case("open")) {
             return "";
         }
-        self.source[self.tokens[port + 1].end..self.tokens[end].start].trim()
+        self.source[self.tokens[i].start..self.tokens[end - 1].end].trim()
     }
 
     // In a SystemVerilog .name binding the token names both the child
     // port and the same-named signal in the parent.
     pub(super) fn implicit_net(&self, i: usize) -> Option<&Decl> {
-        if !matches!(self.text(i + 1), "," | ")") {
+        if self.vhdl.is_some() || !matches!(self.text(i + 1), "," | ")") {
             return None;
         }
         let ty = self.connections.get(&i)?;
@@ -78,14 +80,27 @@ impl Document {
         self.simple_net(i)
     }
 
+    // A direct binding can be followed from either endpoint. A net inside
+    // a larger expression cannot be equated to the entire port.
+    pub(super) fn direct_actual(&self, port: usize) -> Option<usize> {
+        let (start, end) = self.association(port)?;
+        (start + 1 == end || self.select(start).is_some_and(|(_, next)| next == end))
+            .then_some(start)
+    }
+
+    pub(super) fn binding_port(&self, i: usize) -> Option<usize> {
+        if self.connections.contains_key(&i) {
+            return Some(i);
+        }
+        let port = i.checked_sub(2)?;
+        (self.direct_actual(port) == Some(i)).then_some(port)
+    }
+
     pub(super) fn simple_net(&self, port: usize) -> Option<&Decl> {
-        let i = if self.text(port + 1) != "(" {
-            port
-        } else if self.text(port + 3) == ")" {
-            port + 2
-        } else {
+        let (i, end) = self.association(port)?;
+        if end != i + 1 {
             return None;
-        };
+        }
         self.local(self.scope_at[i], self.text(i))
             .map(|d| &self.decls[d])
     }
@@ -144,13 +159,13 @@ impl Navigator {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let dest = if port < inst.name {
+            let dest = if doc.is_param(ty, port) {
                 &mut params
             } else {
                 &mut entries
             };
             let width = end
-                .and_then(|e| width(&e.doc.signature(e.decl)))
+                .and_then(|e| e.port_width(doc, ty))
                 .map(|w| format!("{w}b"))
                 .unwrap_or_default();
             let mut item = row(kind, name, width, Some(target));
@@ -160,7 +175,7 @@ impl Navigator {
                 if doc.binding(port).len() <= 1024 {
                     item.actions.push(views::copy(
                         "binding",
-                        format!(".{name}({})", doc.binding(port)),
+                        doc.binding_text(name, doc.binding(port)),
                     ));
                 }
             }
@@ -176,7 +191,17 @@ impl Navigator {
                 break;
             }
         }
-        for (title, items) in [("Overrides", params), ("Named ports", entries)] {
+        for (title, items) in [
+            (
+                if doc.vhdl.is_some() {
+                    "Generics"
+                } else {
+                    "Overrides"
+                },
+                params,
+            ),
+            ("Named ports", entries),
+        ] {
             if !items.is_empty() {
                 section(&mut rows, title, items.len() / 2);
                 rows.extend(items);
@@ -190,25 +215,19 @@ impl Navigator {
 
     pub(super) fn parents(&self, symbol: Symbol<'_>) -> Vec<Row> {
         let mut result = Vec::new();
+        let symbol = self.implementation(symbol);
         let Some(owner) = symbol.owner() else {
             return result;
         };
         for (uri, doc) in &self.docs {
-            // Search just the candidates with this spelling and matching type.
-            let Some(hits) = doc.uses.get(symbol.name()) else {
-                continue;
-            };
-            if !doc.uses.contains_key(owner) {
-                continue;
-            }
-            for &i in hits {
+            for i in doc.candidates(symbol) {
                 let Some(&ty) = doc.connections.get(&i) else {
                     continue;
                 };
-                if doc.text(ty) != owner
+                if !doc.text(ty).eq_ignore_ascii_case(owner)
                     || !self
-                        .member(uri, owner, symbol.name())
-                        .is_some_and(|s| std::ptr::eq(s.decl, symbol.decl))
+                        .member(uri, doc.text(ty), doc.text(i))
+                        .is_some_and(|s| std::ptr::eq(self.implementation(s).decl, symbol.decl))
                 {
                     continue;
                 }
@@ -223,7 +242,7 @@ impl Navigator {
                     Some(location(
                         uri,
                         doc,
-                        if doc.text(i + 1) == "(" && !expr.is_empty() {
+                        if matches!(doc.text(i + 1), "(" | "=>") && !expr.is_empty() {
                             i + 2
                         } else {
                             i
@@ -294,9 +313,10 @@ impl Navigator {
         if matches!(s.decl.kind, "input" | "output" | "inout" | "parameter") {
             group(&mut rows, "Parent connections", self.parents(s));
         }
+        let s = self.implementation(s);
         let source = s.doc;
-        for &i in source.uses.get(s.name()).into_iter().flatten() {
-            if i == s.decl.name && !source.assignment(i) {
+        for &i in source.hits(s.name()).into_iter().flatten() {
+            if i == s.decl.name && source.inherited(s.decl).is_none() && !source.assignment(i) {
                 continue;
             }
             let resolved = self.resolve(s.uri, source, i);
@@ -305,7 +325,7 @@ impl Navigator {
                 .is_some_and(|net| std::ptr::eq(net, s.decl))
             {
                 resolved
-            } else if resolved.is_some_and(|r| std::ptr::eq(r.decl, s.decl)) {
+            } else if resolved.is_some_and(|r| std::ptr::eq(self.implementation(r).decl, s.decl)) {
                 self.connected(s.uri, source, i)
             } else {
                 continue;
@@ -393,6 +413,7 @@ impl Navigator {
             };
             let scope = module.doc.scope_at[module.decl.name];
             let mut used = HashSet::new();
+            let fold = if doc.vhdl.is_some() { doc } else { module.doc };
             let mut connected = 0;
             let mut named = 0;
             for i in ty..doc.instance_ends[&ty] {
@@ -400,22 +421,22 @@ impl Navigator {
                     continue;
                 }
                 let port = doc.text(i);
-                let param = i < inst.name;
+                let param = doc.is_param(ty, i);
                 if !param {
                     ports += 1;
                     named += 1;
                 }
-                if !used.insert((param, port)) {
+                if !used.insert((param, fold.key(port))) {
                     duplicates.push(issue("error", i, format!("{name}.{port}")));
                     continue;
                 }
-                let decl = module.doc.scopes[scope]
-                    .symbols
-                    .get(port)
-                    .map(|&idx| &module.doc.decls[idx]);
+                let decl = module
+                    .doc
+                    .lookup(scope, port, doc.vhdl.is_some())
+                    .map(|idx| &module.doc.decls[idx]);
                 let Some(d) = decl.filter(|d| {
                     if param {
-                        d.kind == "parameter"
+                        module.doc.generic(d)
                     } else {
                         matches!(d.kind, "input" | "output" | "inout")
                     }
@@ -438,8 +459,10 @@ impl Navigator {
                     ));
                 } else {
                     connected += 1;
-                    if let (Some(a), Some(b)) = (fixed_width(module.doc, d), doc.binding_width(i))
-                        && a != b
+                    if let (Some(a), Some(b)) = (
+                        Symbol { decl: d, ..module }.port_width(doc, ty),
+                        doc.binding_width(i),
+                    ) && a != b
                     {
                         let mut r = issue("warning", i, format!("{a}b vs {b}b · {port}"));
                         r.actions.push(views::jump(
@@ -454,6 +477,10 @@ impl Navigator {
             // A wildcard or conditional can supply ports outside this list.
             let end = doc.instance_ends[&ty];
             if named > 0
+                && !doc
+                    .vhdl
+                    .as_ref()
+                    .is_some_and(|v| v.positional.contains(&ty))
                 && doc.text(end - 1) == ")"
                 && doc.text(end) == ";"
                 && !(inst.name..end)
@@ -468,12 +495,17 @@ impl Navigator {
                             d.scope == scope
                                 && d.kind == "input"
                                 && module.doc.text(d.name + 1) != "="
+                                && !module
+                                    .doc
+                                    .vhdl
+                                    .as_ref()
+                                    .is_some_and(|v| v.defaults.contains(&d.name))
                         })
                         .collect::<Vec<_>>()
                 });
                 for d in required.iter() {
                     let port = module.doc.text(d.name);
-                    if !used.contains(&(false, port)) && omitted.len() < 512 {
+                    if !used.contains(&(false, fold.key(port))) && omitted.len() < 512 {
                         let mut r = issue(
                             "warning",
                             inst.name,
@@ -484,7 +516,7 @@ impl Navigator {
                             location(module.uri, module.doc, d.name),
                         ));
                         r.actions
-                            .push(views::copy("port binding", format!(".{port}({port})")));
+                            .push(views::copy("port binding", doc.binding_text(port, port)));
                         omitted.push(r);
                     }
                 }

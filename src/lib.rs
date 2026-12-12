@@ -2,12 +2,14 @@ mod bits;
 mod clocks;
 mod features;
 mod flow;
+mod hover;
 mod literals;
 mod network;
 mod syntax;
 #[cfg(test)]
 mod tests;
 mod trace;
+mod vhdl;
 mod views;
 
 use percent_encoding::percent_decode_str;
@@ -31,6 +33,7 @@ pub struct Navigator {
     dirty: HashSet<String>,
     routes: std::cell::OnceCell<network::Workspace>,
     revision: u64,
+    relink_vhdl: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -41,54 +44,31 @@ struct Symbol<'a> {
 }
 
 impl<'a> Symbol<'a> {
+    fn dialect(self) -> &'static str {
+        if self.doc.vhdl.is_some() {
+            "VHDL"
+        } else if self
+            .uri
+            .rsplit_once('.')
+            .is_some_and(|(_, s)| s.eq_ignore_ascii_case("sv") || s.eq_ignore_ascii_case("svh"))
+        {
+            "SV"
+        } else {
+            "Verilog"
+        }
+    }
     fn name(self) -> &'a str {
         self.doc.text(self.decl.name)
     }
     fn location(self) -> Value {
+        if let Some(port) = self.doc.inherited(self.decl) {
+            return port.location.clone();
+        }
         location(self.uri, self.doc, self.decl.name)
     }
     fn owner(self) -> Option<&'a str> {
         let decl = self.doc.scopes[self.decl.scope].owner?;
         Some(self.doc.text(self.doc.decls[decl].name))
-    }
-    fn info(self) -> String {
-        let owner = self
-            .owner()
-            .map(|name| format!("{name} · "))
-            .unwrap_or_default();
-        let kind = self.decl.kind;
-        let width = width(&self.doc.signature(self.decl))
-            .map(|bits| format!(" · {bits} bits"))
-            .unwrap_or_default();
-        format!("{owner}{kind}{width}")
-    }
-    fn hover(self) -> Value {
-        let signature = self.doc.signature(self.decl);
-        let file = filename(self.uri);
-        let line = self.doc.line(self.decl.name) + 1;
-        let info = self.info();
-        let note = self.doc.source[..self.doc.tokens[self.decl.prefix].start]
-            .lines()
-            .rev()
-            .find(|s| !s.trim().is_empty())
-            .and_then(|s| s.trim().strip_prefix("//"))
-            .map(str::trim)
-            .filter(|s| s.chars().any(|c| c.is_alphabetic()))
-            .unwrap_or("");
-        let note = if note.is_empty() {
-            String::new()
-        } else {
-            format!("\n{}", note.chars().take(180).collect::<String>())
-        };
-        let mut rows = vec![
-            json!({"kind":self.decl.kind,"label":self.name(),"detail":info}),
-            json!({"kind":"code","label":signature}),
-            json!({"kind":"file","label":format!("{file}:{line}")}),
-        ];
-        if !note.is_empty() {
-            rows.push(json!({"kind":"reference","label":note.split_whitespace().collect::<Vec<_>>().join(" ")}));
-        }
-        json!({"contents":{"kind":"plaintext","value":format!("{signature}\n{info}\n{file}:{line}{note}")},"vtcodeRows":rows})
     }
 }
 
@@ -128,10 +108,10 @@ impl Navigator {
     fn remove_globals(&mut self, uri: &str) {
         if let Some(doc) = self.docs.get(uri) {
             for name in doc.scopes[0].symbols.keys() {
-                if let Some(files) = self.globals.get_mut(name) {
+                if let Some(files) = self.globals.get_mut(&name.to_ascii_lowercase()) {
                     files.retain(|file| file != uri);
                     if files.is_empty() {
-                        self.globals.remove(name);
+                        self.globals.remove(&name.to_ascii_lowercase());
                     }
                 }
             }
@@ -141,11 +121,16 @@ impl Navigator {
     fn parse(&mut self, uri: String, source: String) {
         self.routes.take();
         self.revision += 1;
+        self.relink_vhdl |= vhdl::handles(&uri);
         self.remove_globals(&uri);
-        let doc = Document::parse(source);
+        let doc = if vhdl::handles(&uri) {
+            vhdl::parse(source)
+        } else {
+            Document::parse(source)
+        };
         for name in doc.scopes[0].symbols.keys() {
             self.globals
-                .entry(name.clone())
+                .entry(name.to_ascii_lowercase())
                 .or_default()
                 .push(uri.clone());
         }
@@ -191,7 +176,7 @@ impl Navigator {
     }
 
     fn global<'a>(&'a self, from: &str, name: &str) -> Option<Symbol<'a>> {
-        let candidates = self.globals.get(name)?;
+        let candidates = self.globals.get(&name.to_ascii_lowercase())?;
         // Explicit includes take precedence over coincidental same-name macros.
         let included = if candidates.len() > 1 {
             self.docs.get(from).and_then(|doc| {
@@ -203,22 +188,34 @@ impl Navigator {
         } else {
             None
         };
-        let uri = included.or_else(|| {
-            candidates
-                .iter()
-                .map(String::as_str)
-                .max_by_key(|file| (affinity(from, file), *file))
-        })?;
-        let doc = self.docs.get(uri)?;
-        let decl = doc.decls.get(doc.local(0, name)?)?;
-        Some(Symbol { uri, doc, decl })
+        let native = self.docs.get(from).is_some_and(|d| d.vhdl.is_some());
+        candidates
+            .iter()
+            .filter_map(|uri| {
+                let doc = self.docs.get(uri)?;
+                let decl = &doc.decls[doc.lookup(0, name, native)?];
+                Some(Symbol { uri, doc, decl })
+            })
+            .max_by_key(|s| {
+                (
+                    included == Some(s.uri),
+                    !s.arch_only(),
+                    affinity(from, s.uri),
+                    native == s.doc.vhdl.is_some(),
+                    s.uri,
+                )
+            })
     }
 
     fn member<'a>(&'a self, from: &str, ty: &str, name: &str) -> Option<Symbol<'a>> {
         let owner = self.global(from, ty)?;
         let doc = owner.doc;
         let scope = doc.scope_at[owner.decl.name];
-        let decl = &doc.decls[*doc.scopes[scope].symbols.get(name)?];
+        let decl = &doc.decls[doc.lookup(
+            scope,
+            name,
+            self.docs.get(from).is_some_and(|d| d.vhdl.is_some()),
+        )?];
         Some(Symbol {
             uri: owner.uri,
             doc,
@@ -235,6 +232,14 @@ impl Navigator {
             return self.global(uri, name);
         }
         if i >= 2 && doc.text(i - 1) == "." {
+            if doc.vhdl.is_some() {
+                if doc.text(i - 2).eq_ignore_ascii_case("work")
+                    || doc.vhdl.as_ref()?.imports.contains(&i)
+                {
+                    return self.global(uri, name);
+                }
+                return self.member(uri, doc.text(i - 2), name);
+            }
             let prev = doc.local(doc.scope_at[i], doc.text(i - 2))?;
             let ty = doc.decls[prev].target?;
             return self.member(uri, doc.text(ty), name);
@@ -244,6 +249,12 @@ impl Navigator {
         }
         if let Some(idx) = doc.local(doc.scope_at[i], name) {
             let decl = &doc.decls[idx];
+            if let Some(port) = doc.inherited(decl) {
+                return self.interface(port);
+            }
+            if doc.vhdl.is_some() && decl.kind == "module" && decl.prefix == decl.name {
+                return self.global(uri, name);
+            }
             if decl.name == i
                 && let Some(target) = decl.target
             {
@@ -252,6 +263,22 @@ impl Navigator {
                     .or(Some(Symbol { uri, doc, decl }));
             }
             return Some(Symbol { uri, doc, decl });
+        }
+        if let Some(v) = &doc.vhdl {
+            if let Some(&owner) = doc.scopes[doc.scope_at[i]].owner.as_ref() {
+                let d = &doc.decls[owner];
+                if d.kind == "module"
+                    && d.name == d.prefix
+                    && let Some(s) = self.member(uri, doc.text(d.name), name)
+                {
+                    return Some(s);
+                }
+            }
+            for &pkg in &v.imports {
+                if let Some(member) = self.member(uri, doc.text(pkg), name) {
+                    return Some(member);
+                }
+            }
         }
         self.global(uri, name)
     }
@@ -262,16 +289,11 @@ impl Navigator {
         if let Some(decl) = doc.implicit_net(i) {
             return Some(Symbol { uri, doc, decl });
         }
-        let other = if doc.connections.contains_key(&i) && doc.text(i + 1) == "(" {
-            i + 2
-        } else if i >= 2 && doc.text(i - 1) == "(" && doc.connections.contains_key(&(i - 2)) {
-            i - 2
+        let other = if doc.connections.contains_key(&i) {
+            doc.direct_actual(i).filter(|&token| token != i)?
         } else {
-            return None;
+            doc.binding_port(i)?
         };
-        if !matches!(doc.text(i.max(other) + 1), ")" | "[") {
-            return None;
-        }
         self.resolve(uri, doc, other)
     }
 
@@ -281,10 +303,7 @@ impl Navigator {
             if only.is_some_and(|target| target != uri) {
                 continue;
             }
-            let Some(indices) = doc.uses.get(symbol.name()) else {
-                continue;
-            };
-            for &i in indices {
+            for i in doc.candidates(symbol) {
                 if !include_decl && uri == symbol.uri && i == symbol.decl.name {
                     continue;
                 }
@@ -327,6 +346,12 @@ impl Navigator {
             return doc.folds();
         }
         if method == "textDocument/documentLink" {
+            if let Some(v) = &doc.vhdl {
+                return Value::Array(v.imports.iter().filter_map(|&i|{
+                    let s=self.global(uri,doc.text(i)).filter(|s|s.decl.kind=="package")?;
+                    Some(json!({"range":doc.range(i),"target":s.uri,"tooltip":format!("Open package {}",s.name())}))
+                }).collect());
+            }
             return Value::Array(doc.includes.iter().filter_map(|&i| {
                 let target=self.include(uri,doc.text(i))?;
                 Some(json!({"range":doc.range(i),"target":target,"tooltip":format!("Open {}",filename(target))}))
@@ -395,23 +420,7 @@ impl Navigator {
         };
         match method {
             "textDocument/definition" | "textDocument/declaration" => symbol.location(),
-            "textDocument/hover" => {
-                let mut hover = symbol.hover();
-                symbol.clock_hover(&mut hover);
-                if let Some(other) = self.connected(uri, doc, i) {
-                    let label = format!(
-                        "{}\nConnected to {}.{}",
-                        hover["contents"]["value"].as_str().unwrap_or_default(),
-                        other.owner().unwrap_or("local"),
-                        other.name()
-                    );
-                    hover["contents"]["value"] = Value::String(label);
-                    hover["vtcodeRows"].as_array_mut().unwrap().insert(2,json!({
-                        "kind":"connection","label":format!("{}.{}",other.owner().unwrap_or("local"),other.name()),"detail":other.decl.kind
-                    }));
-                }
-                hover
-            }
+            "textDocument/hover" => self.symbol_hover(uri, doc, i, symbol),
             "vtcode/inspect" => self.inspect(symbol, uri, doc, i),
             "textDocument/references" => self.references(
                 symbol,
@@ -449,6 +458,7 @@ impl LanguageServer for Navigator {
                 };
                 update.apply(&mut doc.source, text);
                 self.revision += 1;
+                self.relink_vhdl |= doc.vhdl.is_some();
                 if !inline {
                     self.dirty.insert(update.uri);
                 }
@@ -476,6 +486,7 @@ impl LanguageServer for Navigator {
                     self.dirty.remove(uri);
                     self.routes.take();
                     self.revision += 1;
+                    self.relink_vhdl |= vhdl::handles(uri);
                     self.remove_globals(uri);
                     self.docs.remove(uri);
                 }
@@ -490,6 +501,9 @@ impl LanguageServer for Navigator {
                 let text = std::mem::take(&mut self.docs.get_mut(&uri).unwrap().source);
                 self.parse(uri, text);
             }
+        }
+        if std::mem::take(&mut self.relink_vhdl) {
+            self.link_architectures();
         }
         if method == "workspace/symbol" {
             return self.symbols(params["query"].as_str().unwrap_or_default());

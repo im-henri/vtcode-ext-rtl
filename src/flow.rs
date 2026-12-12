@@ -40,8 +40,10 @@ impl Graph {
         while i < doc.tokens.len() {
             let at = i;
             i += 1;
-            if !matches!(doc.text(i), "=" | "<" | "[" | "+" | "-" | "&" | "|" | "^")
-                || !syntax::identifier(doc.text(at))
+            if !matches!(
+                doc.text(i),
+                ":" | "(" | "=" | "<" | "[" | "+" | "-" | "&" | "|" | "^"
+            ) || !syntax::identifier(doc.text(at))
                 || (at > 0 && doc.text(at - 1) == ".")
                 || !doc.assignment(at)
             {
@@ -53,10 +55,14 @@ impl Graph {
             if !net(&doc.decls[dest]) {
                 continue;
             }
-            while doc.text(i) == "[" {
+            while doc.select_open(i) {
                 i = doc.after(i);
             }
-            let nonblocking = doc.text(i) == "<";
+            let nonblocking = doc.text(i) == "<"
+                && doc
+                    .vhdl
+                    .as_ref()
+                    .is_none_or(|v| v.clocked_scopes.contains(&doc.scope_at[at]));
             i += if doc.text(i) == "=" { 1 } else { 2 };
             let mut depth = 0usize;
             while i < doc.tokens.len() {
@@ -139,7 +145,7 @@ fn local_rows(s: Symbol<'_>, edges: Option<&Vec<Edge>>, kind: &str) -> Vec<Row> 
 impl Navigator {
     fn boundaries(&self, s: Symbol<'_>) -> Vec<Row> {
         let mut links = Vec::new();
-        for &i in s.doc.uses.get(s.name()).into_iter().flatten() {
+        for &i in s.doc.hits(s.name()).into_iter().flatten() {
             let (port, ty) = if s
                 .doc
                 .implicit_net(i)
@@ -191,6 +197,7 @@ impl Navigator {
                 row("reference", "Right-click for assignments", "", None),
             ]);
         };
+        let s = self.implementation(s);
         let mut rows = vec![row(s.decl.kind, s.name(), s.decl.kind, Some(s.location()))];
         s.actions(&mut rows[0]);
         if !net(s.decl) {

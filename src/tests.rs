@@ -190,7 +190,9 @@ fn generated_designs() {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
-                walk(n, &path);
+                if entry.file_name() != "rtl-samples" {
+                    walk(n, &path);
+                }
             } else if path.extension().is_some_and(|ext| ext == "sv") {
                 add(
                     n,
@@ -703,7 +705,7 @@ fn literal_inspection_handles_width_sign_unknowns_and_truncation() {
 }
 
 #[test]
-fn hints_are_scoped_to_single_bindings_and_the_requested_viewport() {
+fn hints_group_named_bindings_in_the_requested_viewport() {
     let mut n = Navigator::default();
     add(
         &mut n,
@@ -716,7 +718,11 @@ fn hints_are_scoped_to_single_bindings_and_the_requested_viewport() {
         "module t;\n alu u(\n .clk(clk),\n .a(data),\n .y());\n alu v(.clk(clk), .a(data), .y());\nendmodule",
     );
     let hints=n.query("textDocument/inlayHint",&json!({"textDocument":{"uri":TOP},"range":{"start":{"line":3,"character":0},"end":{"line":6,"character":0}}}));
-    assert_eq!(hints.as_array().unwrap().len(), 2);
+    assert_eq!(hints.as_array().unwrap().len(), 3);
+    assert_eq!(
+        hints[2]["label"],
+        "→ in · 1b  clk  │  → in · 8b  a  │  ← out · open  y"
+    );
     assert_eq!(hints[0]["label"], "→ in · 8b");
     assert_eq!(hints[0]["position"]["line"], 3);
     assert_eq!(hints[1]["label"], "← out · open");
@@ -1293,4 +1299,484 @@ fn graph_bit_numbering_survives_registers_and_aliases() {
     let rows = advance(&n, &mut q, "y[2]");
     assert!(rows.iter().any(|r| r["label"] == "d"));
     assert!(rows.iter().all(|r| r["label"] != "d[2]"));
+}
+
+mod rtl {
+    use super::*;
+    const VHD: &str = "file:///ws/core/bridge.VHDL";
+    const ENTITY: &str = r#"library ieee;
+use ieee.std_logic_1164.all;
+ENTITY Bridge IS
+  generic (Width : positive := 8);
+  port (Clk, EN : in std_logic;
+        Din : in std_logic_vector(0 to 7);
+        Dout : out std_logic_vector(0 to 7);
+        spare : in std_logic := '0');
+end entity;
+architecture rtl of BRIDGE is
+  signal stage : std_logic_vector(0 to 7);
+begin
+  sample : process(clk)
+  begin
+    if rising_edge(cLk) then
+      if en = '1' then
+        STAGE <= diN;
+      end if;
+    end if;
+  end process;
+  DOUT <= stage;
+  -- DOUT <= din;
+end architecture;"#;
+    const PARENT: &str = r#"module top(input clk, input en, input [7:0] pins, output [7:0] data);
+bridge #(.width(8)) dut (.clk(clk), .en(en), .DIN(pins), .dout(data));
+wire use_bit = data[2];
+endmodule"#;
+
+    #[test]
+    fn mixed_sv_parent_maps_direction_and_returns_through_same_instance() {
+        let mut n = Navigator::default();
+        add(&mut n, TOP, PARENT);
+        add(&mut n, VHD, ENTITY);
+        let definition = def(&mut n, "dout(data");
+        assert_eq!(definition["uri"], VHD);
+        assert_eq!(definition["range"]["start"]["line"], 6);
+        assert_eq!(def(&mut n, "width(8)")["uri"], VHD);
+        assert_eq!(
+            at(&mut n, VHD, "STAGE <=", "textDocument/definition")["range"]["start"]["line"],
+            10
+        );
+        let hover = at(&mut n, TOP, "DIN(pins", "textDocument/hover");
+        assert!(
+            hover
+                .to_string()
+                .contains("Din : in std_logic_vector(0 to 7)")
+        );
+        assert!(hover.to_string().contains("top.pins"));
+        let refs = at(&mut n, VHD, "Dout :", "textDocument/references");
+        assert_eq!(refs.as_array().unwrap().len(), 3, "{refs}");
+        assert_eq!(n.checks(TOP, &n.docs[TOP])[0]["detail"], "0");
+        let mut q = graph_params(&n, TOP, "data[2]");
+        for name in ["Dout(5)", "stage(5)", "Din(5)", "pins[2]"] {
+            advance(&n, &mut q, name);
+        }
+        let template = at(&mut n, VHD, "Bridge IS", "vtcode/inspect");
+        assert!(
+            template
+                .to_string()
+                .contains("u_Bridge : entity work.Bridge")
+        );
+        assert!(template.to_string().contains(".Dout(Dout)"));
+    }
+
+    #[test]
+    fn vhdl_component_to_verilog_handles_maps_guards_and_edits() {
+        let mut n = Navigator::default();
+        add(
+            &mut n,
+            CHILD,
+            "module Core #(parameter W=4)(input [3:0] Src, output [3:0] Dst); assign Dst=Src; endmodule",
+        );
+        let src = r#"entity Main is
+  port(Word: in std_logic_vector(3 downto 0); Y: out std_logic);
+end Main;
+architecture Impl of Main is
+  signal Data : std_logic_vector(7 downto 0);
+begin
+  c : CORE generic map(w => 4)
+    port map (src => WORD, DST => DATA(7 downto 4));
+  y <= data(6);
+end Impl;"#;
+        add(&mut n, VHD, src);
+        for needle in ["CORE generic", "w =>", "src =>", "DST =>"] {
+            assert_eq!(
+                at(&mut n, VHD, needle, "textDocument/definition")["uri"],
+                CHILD
+            );
+        }
+        assert_eq!(n.checks(VHD, &n.docs[VHD])[0]["detail"], "0");
+        let mut q = graph_params(&n, VHD, "data(6)");
+        for name in ["Dst[2]", "Src[2]", "Word(2)"] {
+            advance(&n, &mut q, name);
+        }
+        let map = n.trace(
+            VHD,
+            &n.docs[VHD],
+            Some(*n.docs[VHD].types.keys().next().unwrap()),
+        );
+        assert!(map.to_string().contains("Generics"));
+        assert!(map.to_string().contains("DST => DATA(7 downto 4)"));
+        assert!(n.global(CHILD, "CORE").is_none());
+        assert!(n.member(CHILD, "Core", "dst").is_none());
+        let d = &n.docs[VHD];
+        let pos = d.position(src.find("src =>").unwrap() + 1);
+        let completion = n.query(
+            "textDocument/completion",
+            &json!({"textDocument":{"uri":VHD},"position":pos}),
+        );
+        assert_eq!(completion["items"][0]["label"], "Src");
+        add(
+            &mut n,
+            CHILD,
+            "module Core(input [2:0] Src,output [3:0] Dst); endmodule",
+        );
+        assert!(n.checks(VHD, &n.docs[VHD]).to_string().contains("3b vs 4b"));
+        assert!(at(&mut n, VHD, "w =>", "textDocument/definition").is_null());
+    }
+
+    #[test]
+    fn vhdl_packages_clocked_processes_and_recovery() {
+        let mut n = Navigator::default();
+        add(&mut n, VHD, ENTITY);
+        let d = &n.docs[VHD];
+        assert!(!d.folds().as_array().unwrap().is_empty());
+        assert!(d.semantic_tokens()["data"].as_array().unwrap().len() > 65);
+        let q = graph_params(&n, VHD, "STAGE <=");
+        let rows = graph_rows(&n, &q);
+        for name in ["Clk", "EN", "Din", "rising_edge(cLk)"] {
+            assert!(
+                rows.iter().any(|r| r["label"] == name),
+                "{name} missing in {rows:?}"
+            );
+        }
+        let pkg = "file:///ws/core/types.vhd";
+        add(
+            &mut n,
+            pkg,
+            "package Types is constant Depth: natural := 42; end package;",
+        );
+        add(
+            &mut n,
+            VHD,
+            "use work.types.all; entity Foo is generic (N: positive := DePtH); end;",
+        );
+        for needle in ["types.all", "DePtH"] {
+            assert_eq!(
+                at(&mut n, VHD, needle, "textDocument/definition")["uri"],
+                pkg
+            );
+        }
+        for (i, _) in ENTITY.char_indices() {
+            add(&mut n, VHD, &ENTITY[..i]);
+            let doc = &n.docs[VHD];
+            n.outline(VHD, doc);
+            n.checks(VHD, doc);
+            doc.clock_blocks();
+            for decl in &doc.decls {
+                doc.signature(decl);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VTCODE_CPS_ROOT/rtl-samples"]
+    fn open_source_designs() {
+        let base = std::path::PathBuf::from(std::env::var_os("VTCODE_CPS_ROOT").unwrap())
+            .join("rtl-samples");
+        let mut n = Navigator::default();
+        for dir in ["axis-uart", "cocotb"] {
+            for f in std::fs::read_dir(base.join(dir)).unwrap().flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if vhdl::handles(&name) || name.ends_with(".sv") {
+                    add(&mut n, &name, &std::fs::read_to_string(f.path()).unwrap());
+                }
+            }
+        }
+        assert_eq!(n.docs.len(), 8);
+        let mut bindings = 0;
+        for (uri, doc) in &n.docs {
+            let report = n.checks(uri, doc);
+            for &i in doc.connections.keys() {
+                let target = n
+                    .resolve(uri, doc, i)
+                    .unwrap_or_else(|| panic!("{uri} L{}: {}", doc.line(i) + 1, doc.text(i)));
+                assert!(matches!(
+                    target.decl.kind,
+                    "input" | "output" | "inout" | "parameter"
+                ));
+                bindings += 1;
+            }
+            assert!(!report.to_string().contains("Unresolved"), "{uri} {report}");
+            println!(
+                "{uri}: {} instances, {} named bindings, {} edge controls",
+                doc.types.len(),
+                doc.connections.len(),
+                doc.edge_starts.len()
+            );
+        }
+        println!("Resolved {bindings} named connections and generic/parameter overrides");
+        for uri in ["toplevel.sv", "toplevel.vhdl"] {
+            let mut q = graph_params(&n, uri, "sv_to_vhdl_valid");
+            let r = advance(&n, &mut q, "stream_in_valid");
+            assert!(
+                r.iter()
+                    .any(|r| r["kind"] == "focus" && r["location"]["uri"] == "endian_swapper.vhdl")
+            );
+            advance(&n, &mut q, "stream_out_valid");
+            let mut q = graph_params(&n, uri, "sv_to_vhdl_valid");
+            advance(&n, &mut q, "stream_out_valid");
+            advance(&n, &mut q, "stream_in_valid");
+        }
+    }
+}
+
+#[test]
+fn split_architecture_uses_entity_for_navigation_and_body_for_graph() {
+    let mut n = Navigator::default();
+    let api = "file:///ws/core/gate.vhd";
+    let body = "file:///ws/core/impl.vhd";
+    let ports = "entity gate is port(A: in std_logic; Y: out std_logic); end entity;";
+    add(
+        &mut n,
+        body,
+        "architecture RTL of Gate is signal tmp: std_logic; begin tmp <= a; y <= tmp; end;",
+    );
+    add(
+        &mut n,
+        TOP,
+        "module top(input d,output q); gate u(.A(d),.Y(q)); endmodule",
+    );
+    add(&mut n, api, ports);
+    assert_eq!(
+        at(&mut n, body, "a; y", "textDocument/definition")["uri"],
+        api
+    );
+    assert_eq!(
+        at(&mut n, body, "Gate is", "textDocument/definition")["uri"],
+        api
+    );
+    assert_eq!(
+        at(&mut n, api, "A: in", "textDocument/references")
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let mut q = graph_params(&n, TOP, "q);");
+    for name in ["y", "tmp", "a", "d"] {
+        advance(&n, &mut q, name);
+    }
+    add(&mut n, api, &ports.replace("A:", "B:"));
+    assert!(at(&mut n, body, "a; y", "textDocument/definition").is_null());
+    add(&mut n, api, ports);
+    assert_eq!(
+        at(&mut n, body, "a; y", "textDocument/definition")["uri"],
+        api
+    );
+    n.request(
+        "textDocument/didClose",
+        &json!({"textDocument":{"uri":api}}),
+    );
+    assert!(at(&mut n, body, "a; y", "textDocument/definition").is_null());
+}
+
+#[test]
+fn vhdl_enum_members_and_imported_packages() {
+    let mut n = Navigator::default();
+    let pkg = "file:///ws/core/state.vhd";
+    let main = "file:///ws/core/logic.vhd";
+    add(
+        &mut n,
+        pkg,
+        "package states is type State is (Idle, Active, Done); end package;",
+    );
+    add(
+        &mut n,
+        main,
+        "use work.States.all; entity Main is end; architecture rtl of Main is signal step : State; begin step <= ACTIVE; end;",
+    );
+    let hit = at(&mut n, main, "ACTIVE", "textDocument/definition");
+    assert_eq!(hit["uri"], pkg);
+    assert_eq!(
+        hit["range"]["start"]["character"],
+        n.docs[pkg].source.find("Active").unwrap()
+    );
+    assert!(
+        at(&mut n, main, "ACTIVE", "textDocument/hover")
+            .to_string()
+            .contains("Active : State")
+    );
+    assert_eq!(
+        n.query(
+            "textDocument/documentLink",
+            &json!({"textDocument":{"uri":main}})
+        )[0]["target"],
+        pkg
+    );
+    assert!(
+        n.outline(main, &n.docs[main])
+            .to_string()
+            .contains("Imported packages")
+    );
+}
+
+fn visible_hints(n: &Navigator, uri: &str) -> Value {
+    n.query("textDocument/inlayHint",&json!({"textDocument":{"uri":uri},"range":{"start":{"line":0,"character":0},"end":{"line":100,"character":0}}}))
+}
+
+#[test]
+fn compact_port_hints_and_hover_show_both_sides_without_guessing() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        CHILD,
+        "module device(input logic clock, reset, output logic [7:0] data, inout pad);
+leaf a(.c(clock)); leaf b(.c(clock)); endmodule",
+    );
+    add(&mut n, "leaf.sv", "module leaf(input c); endmodule");
+    add(
+        &mut n,
+        TOP,
+        "module board(input clock, reset, inout pad);
+wire [3:0] q;
+device core(.clock(clock), .reset(reset), .data(q), .pad);
+endmodule",
+    );
+    let hints = visible_hints(&n, TOP);
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    assert_eq!(
+        hints[0]["label"],
+        "→ in · 1b  clock, reset  │  ← out · 8b vs 4b  data  │  ↔ io · 1b  pad"
+    );
+    let scalar = at(&mut n, TOP, "clock(clock)", "textDocument/hover");
+    let rows = &scalar["vtcodeRows"];
+    assert_eq!(rows[0]["detail"], "Input · 1 bit");
+    for expected in ["board.clock", "core", "device", "Feeds 2 inputs"] {
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["label"] == expected),
+            "{rows}"
+        );
+    }
+    let bus = at(&mut n, TOP, "data(q)", "textDocument/hover");
+    assert_eq!(bus["vtcodeRows"][0]["detail"], "Output · 8 bits");
+    assert!(bus.to_string().contains("To signal · 4b"));
+    assert!(bus.to_string().contains("Width mismatch"));
+    let net = at(&mut n, TOP, "q),", "textDocument/hover");
+    assert!(net.to_string().contains("From output · 8b"));
+    assert_eq!(net["vtcodeRows"][0]["detail"], "Signal · 4 bits");
+    assert_eq!(
+        at(&mut n, TOP, "pad);\nendmodule", "textDocument/hover")["vtcodeRows"][0]["detail"],
+        "In/out · 1 bit"
+    );
+}
+
+#[test]
+fn hints_mix_unresolved_ports_expressions_and_vhdl_open() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        CHILD,
+        "module dev(input clk, reset, output [7:0] dout); endmodule",
+    );
+    let uri = "file:///ws/core/top.vhd";
+    add(
+        &mut n,
+        uri,
+        "entity Main is end;
+architecture rtl of Main is signal A,B : std_logic; begin
+u : dev port map (CLK => A, unknown => B, Reset => not B, dout => open);
+end;",
+    );
+    assert_eq!(
+        visible_hints(&n, uri)[0]["label"],
+        "→ in · 1b  CLK, Reset  │  ← out · open  dout"
+    );
+    let open = at(&mut n, uri, "dout =>", "textDocument/hover");
+    assert_eq!(open["vtcodeRows"][0]["detail"], "Output · 8 bits");
+    assert!(open.to_string().contains("Open connection"));
+    assert!(
+        at(&mut n, uri, "Reset =>", "textDocument/hover")
+            .to_string()
+            .contains("not B")
+    );
+    let lhs = at(&mut n, uri, "A, unknown", "textDocument/hover");
+    assert!(lhs.to_string().contains("To input · 1b"));
+    assert_eq!(lhs["vtcodeRows"][0]["detail"], "Signal · 1 bit");
+}
+
+#[test]
+fn instance_width_hints_follow_named_overrides_and_live_edits() {
+    let mut n = fixture();
+    let hover = at(&mut n, TOP, "in_data", "textDocument/hover");
+    assert_eq!(hover["vtcodeRows"][0]["detail"], "Input · 32 bits");
+    assert!(
+        visible_hints(&n, TOP)[0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("32b  in_data")
+    );
+    let pos = SOURCE.find("32))").unwrap();
+    n.update(
+        Update {
+            uri: TOP.into(),
+            version: None,
+            range: Some([pos, pos + 2]),
+        },
+        "16",
+    );
+    let new = at(&mut n, TOP, "in_data", "textDocument/hover");
+    assert_eq!(new["vtcodeRows"][0]["detail"], "Input · 16 bits");
+    assert!(new.to_string().contains("Port 16b · bound 32b"));
+    add(
+        &mut n,
+        TOP,
+        &SOURCE.replace(".WIDTH(32)", ".WIDTH(SOME_EXPR)"),
+    );
+    assert_eq!(
+        at(&mut n, TOP, "in_data", "textDocument/hover")["vtcodeRows"][0]["detail"],
+        "Input"
+    );
+}
+
+#[test]
+fn vhdl_generic_width_and_slice_are_separate_from_parent_bus() {
+    let mut n = Navigator::default();
+    let vhdl = "file:///ws/core/bridge.vhd";
+    add(
+        &mut n,
+        vhdl,
+        "entity bridge is generic (WIDTH: positive := 16); port(Data: in std_logic_vector(WIDTH-1 downto 0)); end;",
+    );
+    add(
+        &mut n,
+        TOP,
+        "module top(input [31:0] x); bridge #(.WIDTH(8)) u(.Data(x[15:8])); endmodule",
+    );
+    let port = at(&mut n, TOP, "Data(x", "textDocument/hover");
+    assert_eq!(port["vtcodeRows"][0]["detail"], "Input · 8 bits");
+    assert!(port.to_string().contains("top.x[15:8]"));
+    assert!(!port.to_string().contains("Width mismatch"));
+    assert_eq!(visible_hints(&n, TOP)[0]["label"], "→ in · 8b");
+    let slice = at(&mut n, TOP, "x[15:8]", "textDocument/hover");
+    assert!(slice.to_string().contains("To input · 8b"));
+}
+
+#[test]
+fn literal_bindings_expose_explicit_widths_only() {
+    let mut n = Navigator::default();
+    add(&mut n, CHILD, "module dev(input [7:0] a,b,c); endmodule");
+    add(
+        &mut n,
+        TOP,
+        "module t; dev u(.a(4'hF), .b(42), .c('0)); endmodule",
+    );
+    assert_eq!(
+        visible_hints(&n, TOP)[0]["label"],
+        "→ in · 8b vs 4b  a  │  → in · 8b  b, c"
+    );
+    let hover = at(&mut n, TOP, "a(4'h", "textDocument/hover");
+    assert!(hover.to_string().contains("Literal · 4b"));
+    assert!(hover.to_string().contains("Width mismatch"));
+    let vhdl = "file:///ws/core/t.vhd";
+    add(
+        &mut n,
+        vhdl,
+        r#"entity t is end; architecture rtl of t is begin u : dev port map(a => "0011", b => (others => '0'), c => "00000000"); end;"#,
+    );
+    assert_eq!(
+        visible_hints(&n, vhdl)[0]["label"],
+        "→ in · 8b vs 4b  a  │  → in · 8b  b, c"
+    );
 }

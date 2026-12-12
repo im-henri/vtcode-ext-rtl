@@ -17,7 +17,7 @@ pub(super) fn copy(title: &str, text: String) -> RowAction {
 impl Symbol<'_> {
     /// Build this only for the inspected symbol. Sending complete instantiations
     /// with every module in a workspace outline would dwarf the outline itself.
-    fn template(self) -> Option<String> {
+    fn template(self, vhdl: bool) -> Option<String> {
         if self.decl.kind != "module" || self.name().starts_with('\\') {
             return None;
         }
@@ -31,7 +31,7 @@ impl Symbol<'_> {
                 continue;
             }
             let group = match d.kind {
-                "parameter" if self.doc.text(d.prefix) == "parameter" => &mut params,
+                "parameter" if self.doc.generic(d) => &mut params,
                 "input" | "output" | "inout" => &mut ports,
                 _ => continue,
             };
@@ -43,9 +43,28 @@ impl Symbol<'_> {
             if size > 30_000 || name.starts_with('\\') {
                 return None;
             }
-            group.push(format!("    .{name}({name})"));
+            group.push(if vhdl {
+                format!("    {name} => {name}")
+            } else {
+                format!("    .{name}({name})")
+            });
         }
         let name = self.name();
+        if vhdl {
+            let target = if self.doc.vhdl.is_some() {
+                format!("entity work.{name}")
+            } else {
+                name.to_owned()
+            };
+            let mut text = format!("u_{name} : {target}");
+            for (kind, items) in [("generic", params), ("port", ports)] {
+                if !items.is_empty() {
+                    text.push_str(&format!("\n  {kind} map (\n{}\n  )", items.join(",\n")));
+                }
+            }
+            text.push(';');
+            return Some(text);
+        }
         let overrides = if params.is_empty() {
             String::new()
         } else {
@@ -66,8 +85,19 @@ impl Symbol<'_> {
             row.actions
                 .push(copy("qualified name", format!("{owner}.{}", self.name())));
         }
-        if let Some(template) = self.template() {
+        let vhdl = self.doc.vhdl.is_some();
+        if let Some(template) = self.template(vhdl) {
             row.actions.push(copy("instance template", template));
+            if let Some(other) = self.template(!vhdl) {
+                row.actions.push(copy(
+                    if vhdl {
+                        "Verilog instance"
+                    } else {
+                        "VHDL component instance"
+                    },
+                    other,
+                ));
+            }
         }
     }
 }
@@ -106,6 +136,9 @@ impl Navigator {
         let mut matches = Vec::new();
         for (uri, doc) in &self.docs {
             for decl in &doc.decls {
+                if doc.inherited(decl).is_some() {
+                    continue;
+                }
                 if query.is_empty() && decl.kind != "module" {
                     continue;
                 }
@@ -163,13 +196,14 @@ impl Navigator {
     ) -> Value {
         let line = symbol.doc.line(symbol.decl.name) + 1;
         let signature = symbol.doc.signature(symbol.decl);
-        let bits = width(&signature).map_or_else(String::new, |v| format!("{v}b"));
+        let bits = trace::fixed_width(symbol.doc, symbol.decl)
+            .map_or_else(String::new, |v| format!("{v}b"));
         let mut rows = vec![
             row("section", "At cursor", format!("L{line}"), None),
             row(
                 symbol.decl.kind,
                 symbol.name(),
-                symbol.decl.kind,
+                symbol.kind_name(),
                 Some(symbol.location()),
             ),
             row("code", signature, bits, Some(symbol.location())),
@@ -226,7 +260,7 @@ impl Navigator {
                 Some(other.location()),
             ));
         }
-        if let Some(uses) = doc.uses.get(symbol.name()) {
+        if let Some(uses) = doc.hits(symbol.name()) {
             let hits = uses
                 .iter()
                 .copied()
@@ -258,6 +292,16 @@ impl Navigator {
 
     pub(super) fn outline(&self, uri: &str, doc: &Document) -> Value {
         let mut rows = Vec::new();
+        if let Some(v) = &doc.vhdl {
+            let packages = v
+                .imports
+                .iter()
+                .filter_map(|&i| self.global(uri, doc.text(i)))
+                .filter(|s| s.decl.kind == "package")
+                .map(|s| row("file", s.name(), filename(s.uri), Some(s.location())))
+                .collect();
+            trace::group(&mut rows, "Imported packages", packages);
+        }
         if !doc.includes.is_empty() {
             section(&mut rows, "Includes", doc.includes.len());
             for &i in &doc.includes {
@@ -274,16 +318,44 @@ impl Navigator {
             }
         }
         for (title, kinds) in [
-            ("Modules", &["module", "interface", "package"][..]),
+            (
+                if doc.vhdl.is_some() {
+                    "Entities & packages"
+                } else {
+                    "Modules"
+                },
+                &["module", "interface", "package"][..],
+            ),
+            ("Architectures", &["architecture"][..]),
+            ("Processes", &["process"][..]),
+            ("Types", &["type"][..]),
+            ("Enumeration values", &["enum"][..]),
             ("Instances", &["instance"][..]),
             ("Inputs", &["input"][..]),
             ("Outputs", &["output"][..]),
             ("Bidirectional", &["inout"][..]),
-            ("Parameters", &["parameter", "macro"][..]),
-            ("Functions & tasks", &["function", "task"][..]),
+            (
+                if doc.vhdl.is_some() {
+                    "Generics & constants"
+                } else {
+                    "Parameters"
+                },
+                &["parameter", "macro"][..],
+            ),
+            (
+                if doc.vhdl.is_some() {
+                    "Subprograms"
+                } else {
+                    "Functions & tasks"
+                },
+                &["function", "task"][..],
+            ),
             ("Signals", &["signal"][..]),
         ] {
-            let group = doc.decls.iter().filter(|decl| kinds.contains(&decl.kind));
+            let group = doc
+                .decls
+                .iter()
+                .filter(|decl| kinds.contains(&decl.kind) && doc.inherited(decl).is_none());
             let count = group.clone().count();
             if count == 0 {
                 continue;
@@ -298,9 +370,19 @@ impl Navigator {
                 let detail = if let Some(target) = decl.target {
                     doc.text(target).to_owned()
                 } else if matches!(decl.kind, "signal" | "input" | "output" | "inout") {
-                    width(&doc.signature(decl))
-                        .map(|bits| format!("{bits}b"))
-                        .unwrap_or_else(|| doc.text(decl.prefix).to_owned())
+                    if doc.vhdl.is_some() {
+                        trace::fixed_width(doc, decl)
+                    } else {
+                        width(&doc.signature(decl))
+                    }
+                    .map(|bits| format!("{bits}b"))
+                    .unwrap_or_else(|| {
+                        if doc.vhdl.is_some() {
+                            format!("L{}", doc.line(decl.name) + 1)
+                        } else {
+                            doc.text(decl.prefix).to_owned()
+                        }
+                    })
                 } else {
                     format!("L{}", doc.line(decl.name) + 1)
                 };
@@ -325,7 +407,9 @@ impl Navigator {
         let mut parents = Vec::new();
         for (file, other) in &self.docs {
             for (&ty, &idx) in &other.types {
-                if modules.iter().any(|d| doc.text(d.name) == other.text(ty))
+                if modules
+                    .iter()
+                    .any(|d| doc.text(d.name).eq_ignore_ascii_case(other.text(ty)))
                     && self
                         .global(file, other.text(ty))
                         .is_some_and(|s| s.uri == uri)
@@ -360,7 +444,8 @@ impl Navigator {
             ));
             for inst in children {
                 let ty = doc.text(inst.target.unwrap());
-                let target = self.global(uri, ty).map(Symbol::location);
+                let child = self.global(uri, ty);
+                let target = child.map(Symbol::location);
                 let name = doc.text(inst.name);
                 let detail = if let Some((_, suffix)) = name.rsplit_once('_')
                     && suffix.len() >= 12
@@ -377,7 +462,13 @@ impl Navigator {
                         "warning"
                     },
                     ty,
-                    detail,
+                    if let Some(s) = child
+                        && (doc.vhdl.is_some() || s.doc.vhdl.is_some())
+                    {
+                        format!("{} · {detail}", s.dialect())
+                    } else {
+                        detail
+                    },
                     target.or_else(|| Some(location(uri, doc, inst.name))),
                 ));
                 let item = rows.last_mut().unwrap();
@@ -387,13 +478,19 @@ impl Navigator {
             }
         }
         let mut names = self
-            .globals
-            .keys()
-            .filter_map(|name| self.global(uri, name))
+            .units()
             .filter(|s| s.decl.kind == "module")
             .collect::<Vec<_>>();
-        names.sort_by_key(|s| s.name());
-        section(&mut rows, "Workspace modules", names.len());
+        names.sort_by_key(|s| (s.name(), s.uri));
+        section(
+            &mut rows,
+            if names.iter().any(|s| s.doc.vhdl.is_some()) {
+                "Workspace units"
+            } else {
+                "Workspace modules"
+            },
+            names.len(),
+        );
         rows.last_mut().unwrap().collapsed = names.len() > 12;
         for symbol in names {
             rows.push(row(

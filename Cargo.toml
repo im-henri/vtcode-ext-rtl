@@ -1,9 +1,9 @@
 [package]
-name = "vtcode-verilog"
-version = "0.5.0"
+name = "vtcode-rtl"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.98"
-description = "Verilog and SystemVerilog navigation for VTCode"
+description = "VHDL, Verilog and SystemVerilog navigation for VTCode"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

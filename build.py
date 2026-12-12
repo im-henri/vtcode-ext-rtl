@@ -11,10 +11,10 @@ args = parser.parse_args()
 target = "wasm32-unknown-unknown"
 subprocess.run(["cargo", "build", "--locked", "--release", "--target", target,
                 "--target-dir", str(root / "target")], cwd=root, check=True)
-shutil.copyfile(root / "target" / target / "release" / "vtcode_verilog.wasm", root / "verilog.wasm")
+shutil.copyfile(root / "target" / target / "release" / "vtcode_rtl.wasm", root / "rtl.wasm")
 if args.workspace:
-    dest = args.workspace.resolve() / ".vtcode" / "extensions" / "vtcode-verilog"
+    dest = args.workspace.resolve() / ".vtcode" / "extensions" / "vtcode-rtl"
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ("verilog.wasm", "extension.json"):
+    for name in ("rtl.wasm", "extension.json"):
         shutil.copyfile(root / name, dest / name)
     print(f"Installed in {dest}")

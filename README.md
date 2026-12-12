@@ -1,7 +1,40 @@
-# Verilog Navigator for VTCode
+# RTL Navigator for VTCode
 
-Navigate Verilog and SystemVerilog using a self-contained Wasm extension. VTCode
+Navigate VHDL, Verilog and SystemVerilog using a self-contained Wasm extension. VTCode
 API 3 runs the index in a background worker. No external HDL tool is required.
+
+## Mixed-language navigation
+
+Open a folder containing both sides of the design. One worker indexes
+`.v`, `.vh`, `.sv`, `.svh`, `.vhd`, `.vhdl`, `.vho` and `.vht` files.
+F12 on the formal name in `valid => ready_i` or `.valid(ready_i)` opens
+the child port. F12 on `ready_i` opens the local signal. Hover shows the
+binding, original declaration spelling, source file and language. Follow
+a branch in **Graph** to keep the current instance path, including when
+several instances share a definition.
+
+* **Design** groups entities, architectures, labelled processes, types,
+  generics, constants, enumeration values and signals. Inspect an entity or module and use
+  the row menu to copy an instantiation in either language. A VHDL
+  component instance of a Verilog module assumes a compatible component
+  declaration in scope.
+* **Tree** shows both direct entity instantiations and component instances.
+  Jump through `entity work.child`, or follow a local package with
+  `use work.pkg.all`. Ordinary VHDL identifiers are case insensitive.
+  Verilog references remain case sensitive. VHDL callers can use a unique
+  case-insensitive match for a Verilog name. F12 on an enumeration value
+  such as `ST_IDLE` jumps to its type declaration. Workspace packages also
+  appear in **Design** under **Imported packages**.
+* **Trace**, **Flow** and **Graph** follow assignments, named ports and
+  direct literal slices. For a VHDL vector `0 to 7` connected to a Verilog
+  bus `[7:0]`, bit `(5)` connects to `[2]`. Dynamic ranges stay symbolic.
+* **Clocks** shows writes inside processes with `rising_edge(clk)` or
+  `falling_edge(clk)` and the surrounding conditions. **Checks** covers
+  named port and generic maps, including `open`, repeated bindings, unknown
+  names, omitted required inputs and known width mismatches. An open output
+  is informational.
+* In a VHDL `generic map` or `port map`, request completion after the
+  opening parenthesis or a comma. Suggestions exclude names already bound.
 
 ## Try it
 
@@ -12,10 +45,10 @@ suffixes are `.v`, `.vh`, `.sv` and `.svh`, including uppercase forms.
 | --- | --- |
 | Right-click in source | Choose **Open signal graph** on a net or port, or open Design, Trace, Flow, Clocks or Checks |
 | Right-click in the sidebar | Additional jump targets, copy actions, view shortcuts, pinning and folding |
-| Inlay hints | Port direction and known widths, including mismatches, on single-binding lines in the visible range |
+| Inlay hints | Direction and width, grouped by port name on lines with multiple bindings |
 | Code completion | Local declarations, workspace types and macros, available named ports and parameter overrides after a dot |
-| Folding | Module, function, task, case, generate and begin/end blocks |
-| Hover | Declaration, direction or kind, numeric bus width, enclosing scope, source line and nearby documentation |
+| Folding | Entities, architectures, processes, port maps, modules, functions and control blocks |
+| Hover | Direction, bit width, instance, connected endpoint, local uses, declaration and source location |
 | Ctrl+click or F12 | Follow a signal, function, macro, module type, instance, named port, parameter or quoted include |
 | Shift+F12 | List references to the resolved declaration across indexed files |
 | Ctrl+T | Search workspace symbols, with exact matches first |
@@ -26,6 +59,25 @@ The two names in `.data_i(bus)` go to different places. Follow `data_i` to
 the input port in the child module, or follow `bus` to the parent signal.
 The **At cursor** section links to the other end of simple named connections.
 
+### Read a connection
+
+Hover the port in `.clock(clock)` to see the child input, its width, the
+instance and the parent signal. Hover the argument in parentheses for the
+parent’s perspective. The card reports direct child inputs and outputs,
+local reads and writes, clocked writes, and known width mismatches. It
+skips usage counts for names with more than 512 occurrences in one file.
+Counts describe source references and direct bindings, not elaborated fan-out.
+
+VTCode puts hints after the source text. For example, `.clock(clock), .reset(reset)`
+shows `→ in · 1b  clock, reset`. A change in direction, width or connection
+status starts another group. This works for VHDL associations too. Up to
+32 ports per line are analyzed, and additional ports are counted at the end.
+Hover an individual port for details if the line extends beyond the viewport.
+
+A simple `[W-1:0]` or `(W-1 downto 0)` port uses a named decimal override
+from its instance. More complex widths stay symbolic. A sized literal or
+constant slice shows its own width when it differs from the port.
+
 ### Explore a signal graph
 
 Use a VTCode build with interactive sidebar navigation. Right-click a net or
@@ -33,7 +85,8 @@ port and choose **Open signal graph**, or select **Graph** in the sidebar.
 The graph follows the cursor until you pin it. **Drivers** are upstream data
 sources. **Loads** are downstream consumers. **Clock & conditions** shows events
 and surrounding `if` expressions. **Controls** follows those edges in reverse.
-The register symbol and `<=` mark nonblocking assignments.
+The register symbol and `<=` mark nonblocking assignments in Verilog and
+writes in edge-triggered VHDL processes.
 
 | Gesture | Result |
 | --- | --- |
@@ -157,12 +210,17 @@ rustup target add wasm32-unknown-unknown
 python build.py --workspace C:\path\to\your\design
 ```
 
-The build produces `verilog.wasm` next to `extension.json`. With
+The build produces `rtl.wasm` next to `extension.json`. With
 `--workspace` it also copies both runtime files into the selected folder's
-`.vtcode/extensions/vtcode-verilog`. Open that folder with an API 3 build of
+`.vtcode/extensions/vtcode-rtl`. Open that folder with an API 3 build of
 VTCode. Rebuild with the same option after changes. Use **Extensions: Rescan**
 or reload the extension if VTCode was already running. A manually configured
 server with the same language ID takes priority.
+
+When upgrading from Verilog Navigator, move the old
+`.vtcode/extensions/vtcode-verilog` installation out of the extensions
+directory before rescanning. The new ID is `vtcode.rtl` and the shared
+language server ID is `rtl`. Only one copy should claim the Verilog files.
 
 ## Tests
 
@@ -171,6 +229,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 $env:VTCODE_CPS_ROOT = 'C:\Users\henri\Desktop\vtcode_git\scratch'
 cargo test --release generated_designs -- --ignored --nocapture
+cargo test --release open_source_designs -- --ignored --nocapture
 ```
 
 To test actual Wasmtime activation, the editor's Ctrl+click path, document
@@ -178,14 +237,32 @@ links, live edits and sidebar rendering, run this from the VTCode checkout
 that has the sample designs in `scratch`:
 
 ```powershell
-$env:VTCODE_VERILOG_DIR = (Resolve-Path ..\vtcode_extensions\vtcode-ext-verilog).Path
-cargo test --bin vtcode verilog_cps_wasm -- --ignored --nocapture
+$env:VTCODE_RTL_DIR = (Resolve-Path ..\vtcode_extensions\vtcode-ext-rtl).Path
+cargo test --bin vtcode rtl_cps_wasm -- --ignored --nocapture
+cargo test --bin vtcode rtl_mixed_wasm -- --ignored --nocapture
 ```
+
+The two optional mixed RTL tests expect the following folders beneath
+`scratch/rtl-samples`. Ordinary unit tests use self-contained examples.
+
+* `cocotb/` contains both `toplevel` and `endian_swapper` in `.sv` and
+  `.vhdl` from [cocotb](https://github.com/cocotb/cocotb/tree/master/examples/mixed_language/hdl).
+  Open `toplevel.vhdl` or `toplevel.sv` and trace `sv_to_vhdl_valid`.
+* `axis-uart/` contains the four RTL files from
+  [AXI-Stream UART](https://github.com/svnesbo/axistream_uart/tree/main/src/rtl).
+  Try **Clocks** on `uart_tx.vhd` or follow `baud_gen_enable` into `baud_gen`.
 
 ## Scope
 
-This is a navigation index. It tokenizes source, tracks module and function
-scopes, and binds common declarations and named connections. It does not
+When an entity and its architecture live in different files, navigation
+targets the interface declaration. The graph follows the ports into the
+architecture when the implementation is unambiguous. Different library
+mappings, configurations and multiple architectures for one entity can
+require manual selection in the source. Clock detection recognizes common
+single-edge processes. Other forms such as `clk'event` require manual review.
+
+This is a navigation index. It tokenizes source, tracks common scopes, and
+binds declarations and named connections. It does not
 elaborate a design, evaluate conditional compilation, expand macros, interpret
 file lists, or run simulation or lint. Complex generate scopes, interfaces,
 package imports and computed types can be ambiguous. A literal include first

@@ -41,7 +41,11 @@ impl Guard {
     fn label(self, d: &Document) -> String {
         let condition = excerpt(d, self.start, self.end);
         if self.inverted {
-            format!("!({condition})")
+            if d.vhdl.is_some() {
+                format!("not ({condition})")
+            } else {
+                format!("!({condition})")
+            }
         } else {
             condition
         }
@@ -50,6 +54,9 @@ impl Guard {
 
 impl Block {
     pub(super) fn events(&self, d: &Document) -> String {
+        if d.vhdl.is_some() {
+            return excerpt(d, self.start, self.start + 4);
+        }
         excerpt(d, self.start + 3, self.body - 1)
     }
 
@@ -170,6 +177,17 @@ impl Block {
             format!("L{}", d.line(self.start) + 1),
             Some(location(uri, d, self.start)),
         );
+        if d.vhdl.is_some() {
+            r.actions.push(copy("event control", events));
+            let clk = d.text(self.start + 2);
+            if let Some(idx) = d.local(d.scope_at[self.start], clk) {
+                r.actions.push(jump(
+                    &format!("Go to {clk}"),
+                    location(uri, d, d.decls[idx].name),
+                ));
+            }
+            return r;
+        }
         r.actions
             .push(copy("event control", format!("@({events})")));
         for i in self.start + 3..self.body - 1 {
@@ -195,6 +213,10 @@ impl Document {
             self.edge_starts
                 .iter()
                 .filter_map(|&start| {
+                    if let Some(v) = &self.vhdl {
+                        let &(p, end) = v.processes.get(&start)?;
+                        return Some(Block::process(self, start, p, end));
+                    }
                     let body = self.after(start + 2);
                     if self.text(body - 1) != ")" {
                         return None;
@@ -369,14 +391,15 @@ impl Navigator {
             let child = module.doc;
             let scope = child.scope_at[module.decl.name];
             let mut events = std::collections::BTreeMap::new();
-            for &i in child
-                .edge_starts
-                .iter()
-                .filter(|&&i| child.scope_at[i] == scope)
-            {
+            for &i in child.edge_starts.iter().filter(|&&i| {
+                child.scope_at[i] == scope
+                    || (child.vhdl.is_some() && child.scopes[child.scope_at[i]].parent == scope)
+            }) {
                 // A compound control can also contain asynchronous events.
                 // Keep it separate rather than guessing which is the clock.
-                let event = if child.text(i + 5) == ")" {
+                let event = if child.vhdl.is_some() {
+                    Some((child.text(i), child.text(i + 2)))
+                } else if child.text(i + 5) == ")" {
                     Some((child.text(i + 3), child.text(i + 4)))
                 } else {
                     None
@@ -391,13 +414,14 @@ impl Navigator {
             for i in inst.name + 1..d.instance_ends[&at] {
                 if d.connections.get(&i) == Some(&at)
                     && let Some(net) = d.simple_net(i)
+                    && let Some(idx) = child.lookup(scope, d.text(i), d.vhdl.is_some())
                 {
-                    ports.insert(d.text(i), (net, i));
+                    ports.insert(idx, (net, i));
                 }
             }
             for (event, (first, blocks)) in events {
                 let wiring = event.and_then(|(edge, port)| {
-                    let &(net, i) = ports.get(port)?;
+                    let &(net, i) = ports.get(&child.local(scope, port)?)?;
                     Some((edge, net.name, i))
                 });
                 let key = wiring.map(|(edge, name, _)| (edge, name));
@@ -446,7 +470,13 @@ impl Navigator {
         for (binding, mut items) in groups {
             items.sort_by(|a, b| a.label.cmp(&b.label));
             let title = if let Some((edge, name)) = binding {
-                format!("{edge} {} · children", d.text(name))
+                if edge.eq_ignore_ascii_case("rising_edge")
+                    || edge.eq_ignore_ascii_case("falling_edge")
+                {
+                    format!("{edge}({}) · children", d.text(name))
+                } else {
+                    format!("{edge} {} · children", d.text(name))
+                }
             } else {
                 "Other child controls".into()
             };
@@ -465,8 +495,12 @@ impl Block {
     pub(super) fn controls(&self, d: &Document, mut visit: impl FnMut(usize, usize, usize, bool)) {
         let mut budget = 16_384usize;
         for w in &self.writes {
-            for (start, end, clock) in std::iter::once((self.start + 3, self.body - 1, true))
-                .chain(w.guards.iter().map(|g| (g.start, g.end, false)))
+            for (start, end, clock) in std::iter::once(if d.vhdl.is_some() {
+                (self.start + 2, self.start + 3, true)
+            } else {
+                (self.start + 3, self.body - 1, true)
+            })
+            .chain(w.guards.iter().map(|g| (g.start, g.end, false)))
             {
                 for i in start..end {
                     if budget == 0 {
@@ -478,6 +512,60 @@ impl Block {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Block {
+    // Describe writes in an edge-triggered process, including reset branches.
+    // The edge is shown once in the header, separate from data enables.
+    fn process(d: &Document, start: usize, p: usize, end: usize) -> Self {
+        let mut writes = Vec::new();
+        let mut guards = Vec::<Option<Guard>>::new();
+        let mut i = p + 1;
+        while i < end {
+            let word = d.text(i);
+            if word.eq_ignore_ascii_case("end") && d.text(i + 1).eq_ignore_ascii_case("if") {
+                guards.pop();
+                i += 2;
+                continue;
+            }
+            if word.eq_ignore_ascii_case("if") || word.eq_ignore_ascii_case("elsif") {
+                if word.eq_ignore_ascii_case("elsif") {
+                    guards.pop();
+                }
+                let first = i + 1;
+                while i < end && !d.text(i).eq_ignore_ascii_case("then") && d.text(i) != ";" {
+                    i += 1;
+                }
+                let edge = (first..i).contains(&start);
+                guards.push((first < i && !edge).then_some(Guard {
+                    start: first,
+                    end: i,
+                    inverted: false,
+                }));
+            } else if word.eq_ignore_ascii_case("else") {
+                if let Some(Some(g)) = guards.last_mut() {
+                    g.inverted = true;
+                }
+            } else if d.assignment(i)
+                && let Some(decl) = d.local(d.scope_at[i], word)
+            {
+                writes.push(Write {
+                    decl,
+                    lhs: i,
+                    guards: guards.iter().flatten().copied().take(12).collect(),
+                });
+                if writes.len() >= 8192 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        Self {
+            start,
+            body: start + 5,
+            writes,
         }
     }
 }

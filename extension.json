@@ -1,13 +1,13 @@
 {
-  "id": "vtcode.verilog",
-  "name": "Verilog Navigator",
-  "version": "0.5.0",
-  "description": "Explore Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
+  "id": "vtcode.rtl",
+  "name": "RTL Navigator",
+  "version": "0.6.0",
+  "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
-  "main": "verilog.wasm",
+  "main": "rtl.wasm",
   "languageServer": {
-    "language": "verilog",
-    "filePatterns": ["*.v", "*.sv", "*.vh", "*.svh", "*.V", "*.SV", "*.VH", "*.SVH"],
+    "language": "rtl",
+    "filePatterns": ["*.v", "*.sv", "*.vh", "*.svh", "*.V", "*.SV", "*.VH", "*.SVH", "*.vhd", "*.vhdl", "*.VHD", "*.VHDL", "*.vho", "*.vht", "*.VHO", "*.VHT"],
     "workspaceFiles": true
   },
   "editorContextMenu": [
@@ -19,12 +19,12 @@
     { "title": "Check connections", "action": { "view": "checks" } }
   ],
   "sidebarViews": [
-    { "id": "design", "title": "Verilog · Design" },
-    { "id": "trace", "title": "Verilog · Trace" },
-    { "id": "flow", "title": "Verilog · Flow" },
-    { "id": "graph", "title": "Verilog · Graph" },
-    { "id": "clocks", "title": "Verilog · Clocks", "inspect": false },
-    { "id": "hierarchy", "title": "Verilog · Tree", "inspect": false },
-    { "id": "checks", "title": "Verilog · Checks", "inspect": false }
+    { "id": "design", "title": "RTL · Design" },
+    { "id": "trace", "title": "RTL · Trace" },
+    { "id": "flow", "title": "RTL · Flow" },
+    { "id": "graph", "title": "RTL · Graph" },
+    { "id": "clocks", "title": "RTL · Clocks", "inspect": false },
+    { "id": "hierarchy", "title": "RTL · Tree", "inspect": false },
+    { "id": "checks", "title": "RTL · Checks", "inspect": false }
   ]
 }
