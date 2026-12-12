@@ -1,0 +1,1296 @@
+use super::*;
+
+const TOP: &str = "file:///ws/core/top.sv";
+const CHILD: &str = "file:///ws/core/rtl/alu.sv";
+const HEADER: &str = "file:///ws/core/defs%20and%20constants.vh";
+const SOURCE: &str = r#"`include "defs and constants.vh"
+module top(input logic clk, reset);
+  wire [31:0] data, sum;
+  alu #(.WIDTH(32)) u_alu(.clk(clk), .in_data(data), .out_data(sum));
+  assign data = `VALUE;
+  // assign sum = nope;
+  initial $display("data");
+endmodule"#;
+
+fn add(n: &mut Navigator, uri: &str, src: &str) {
+    n.update(
+        Update {
+            uri: uri.into(),
+            version: None,
+            range: None,
+        },
+        src,
+    );
+}
+
+fn fixture() -> Navigator {
+    let mut n = Navigator::default();
+    add(&mut n, TOP, SOURCE);
+    add(
+        &mut n,
+        CHILD,
+        "module alu #(parameter WIDTH=8) (\n input logic clk,\n input [WIDTH-1:0] in_data,\n output logic [WIDTH-1:0] out_data);\n assign out_data=in_data;\nendmodule",
+    );
+    add(&mut n, "file:///ws/other/alu.sv", "module alu; endmodule");
+    add(&mut n, HEADER, "`define VALUE 42");
+    n
+}
+
+fn at(n: &mut Navigator, uri: &str, needle: &str, method: &str) -> Value {
+    let text = &n.docs[uri].source;
+    let offset = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle}"));
+    let line = text[..offset].matches('\n').count();
+    let col = text[..offset]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .encode_utf16()
+        .count();
+    n.request(
+        method,
+        &json!({"textDocument":{"uri":uri},"position":{"line":line,"character":col}}),
+    )
+}
+
+fn def(n: &mut Navigator, needle: &str) -> Value {
+    at(n, TOP, needle, "textDocument/definition")
+}
+
+#[test]
+fn distinguishes_child_ports_parent_signals_and_parameter_overrides() {
+    let mut n = fixture();
+    for (needle, uri, line) in [
+        ("alu #", CHILD, 0),
+        ("u_alu", CHILD, 0),
+        ("WIDTH", CHILD, 0),
+        ("clk(clk", CHILD, 1),
+        ("clk),", TOP, 1),
+        ("in_data", CHILD, 2),
+        ("data),", TOP, 2),
+        ("out_data", CHILD, 3),
+        ("sum)", TOP, 2),
+        ("VALUE", HEADER, 0),
+    ] {
+        let target = def(&mut n, needle);
+        assert_eq!(target["uri"], uri, "{needle}");
+        assert_eq!(target["range"]["start"]["line"], line, "{needle}");
+    }
+    let hover = at(&mut n, TOP, "data),", "textDocument/hover");
+    let text = hover["contents"]["value"].as_str().unwrap();
+    assert!(
+        text.contains("32 bits") && text.contains("wire [31:0] data") && text.contains("top.sv:3")
+    );
+}
+
+#[test]
+fn resolves_quoted_relative_includes_and_file_links() {
+    let mut n = fixture();
+    assert_eq!(def(&mut n, "constants.vh")["uri"], HEADER);
+    let links = at(&mut n, TOP, "include", "textDocument/documentLink");
+    assert_eq!(links[0]["target"], HEADER);
+    add(&mut n, CHILD, "`include \"../defs and constants.vh\"");
+    assert_eq!(
+        at(&mut n, CHILD, "defs", "textDocument/definition")["uri"],
+        HEADER
+    );
+}
+
+#[test]
+fn references_ignore_comments_strings_and_unrelated_cores() {
+    let mut n = fixture();
+    let refs = at(&mut n, TOP, "data),", "textDocument/references");
+    assert_eq!(refs.as_array().unwrap().len(), 3);
+    let ports = at(&mut n, TOP, "in_data", "textDocument/references");
+    assert_eq!(ports.as_array().unwrap().len(), 3);
+    let highlights = at(&mut n, TOP, "in_data", "textDocument/documentHighlight");
+    assert_eq!(highlights.as_array().unwrap().len(), 1);
+    assert!(def(&mut n, "nope").is_null());
+    assert!(def(&mut n, "data\"").is_null());
+}
+
+#[test]
+fn editor_deltas_are_lazy_and_utf16_positions_are_exact() {
+    let mut n = Navigator::default();
+    let src = "module m; /* 😀 */ wire [15:0] old;\r\nassign old = 1;\r\nendmodule";
+    add(&mut n, TOP, src);
+    let col = src[..src.find("old").unwrap()].encode_utf16().count();
+    assert_eq!(def(&mut n, "old =")["range"]["start"]["character"], col);
+    for (v, at) in [src.find("old").unwrap(), src.rfind("old").unwrap()]
+        .into_iter()
+        .enumerate()
+    {
+        n.update(
+            Update {
+                uri: TOP.into(),
+                version: Some(v as i32),
+                range: Some([at, at + 3]),
+            },
+            "new",
+        );
+    }
+    assert_eq!(n.dirty.len(), 1);
+    assert_eq!(def(&mut n, "new =")["range"]["start"]["character"], col);
+    assert!(n.dirty.is_empty());
+    assert!(!n.docs[TOP].uses.contains_key("old"));
+    n.request(
+        "textDocument/didClose",
+        &json!({"textDocument":{"uri":TOP}}),
+    );
+    assert!(n.docs.is_empty() && n.globals.is_empty());
+}
+
+#[test]
+fn scoped_names_and_hierarchical_signal_references() {
+    let mut n = fixture();
+    add(
+        &mut n,
+        TOP,
+        "module first; wire x; endmodule\nmodule second; logic x; alu a();\nassign x = a.out_data;\nendmodule",
+    );
+    assert_eq!(def(&mut n, "x =")["range"]["start"]["line"], 1);
+    assert_eq!(def(&mut n, "out_data")["uri"], CHILD);
+}
+
+#[test]
+fn incomplete_buffers_do_not_break_indexing() {
+    let mut n = Navigator::default();
+    for end in 0..=SOURCE.len() {
+        add(&mut n, TOP, &SOURCE[..end]);
+        n.request("vtcode/sidebar", &json!({"textDocument":{"uri":TOP}}));
+    }
+}
+
+#[test]
+fn outline_and_hierarchy_are_actionable() {
+    let mut n = fixture();
+    for (view, name, uri) in [("design", "u_alu", TOP), ("hierarchy", "alu", CHILD)] {
+        let rows = n.request(
+            "vtcode/sidebar",
+            &json!({"view":view,"textDocument":{"uri":TOP}}),
+        );
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["label"] == name)
+            .unwrap();
+        assert_eq!(row["location"]["uri"], uri);
+    }
+    let rows = at(&mut n, TOP, "in_data", "vtcode/inspect");
+    assert_eq!(rows[1]["label"], "in_data");
+    assert_eq!(rows[1]["location"]["uri"], CHILD);
+}
+
+#[test]
+#[ignore = "set VTCODE_CPS_ROOT to a local tree of generated SystemVerilog"]
+fn generated_designs() {
+    fn walk(n: &mut Navigator, dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(n, &path);
+            } else if path.extension().is_some_and(|ext| ext == "sv") {
+                add(
+                    n,
+                    &format!("file:///{}", path.to_string_lossy().replace('\\', "/")),
+                    &std::fs::read_to_string(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut n = Navigator::default();
+    let now = std::time::Instant::now();
+    walk(
+        &mut n,
+        &std::path::PathBuf::from(std::env::var_os("VTCODE_CPS_ROOT").unwrap()),
+    );
+    println!("{} files in {:?}", n.docs.len(), now.elapsed());
+    let mut total = 0;
+    let mut found = 0;
+    let mut modules = 0;
+    let mut misses = HashMap::<(&str, &str), usize>::new();
+    let mut top = 0;
+    let mut edge_count = 0;
+    let mut invalid_count = 0;
+    for (uri, doc) in &n.docs {
+        edge_count += doc.edge_starts.len();
+        if !doc.edge_starts.is_empty() {
+            let clocks = n.clocks(uri, doc);
+            assert_eq!(
+                clocks[1]["detail"],
+                doc.edge_starts.len().to_string(),
+                "{uri}"
+            );
+            assert!(clocks.to_string().len() < 2 * 1024 * 1024);
+        }
+        let invalid = doc.select_warnings(uri);
+        if !invalid.is_empty() {
+            println!(
+                "{} invalid selects in {}. First is {}",
+                invalid.len(),
+                filename(uri),
+                invalid[0].label
+            );
+        }
+        invalid_count += invalid.len();
+        modules += doc.decls.iter().filter(|d| d.kind == "module").count();
+        let is_top =
+            filename(uri).starts_with("TOP_") && doc.source.contains("Decoder inst_Decoder");
+        if is_top {
+            top += 1;
+            let overview = flow_at(&n, uri, "cps_actions;");
+            let size = serde_json::to_vec(&overview).unwrap().len();
+            let width = doc
+                .decls
+                .iter()
+                .find(|d| doc.text(d.name) == "cps_actions")
+                .and_then(|d| trace::fixed_width(doc, d))
+                .unwrap() as usize;
+            println!(
+                "{}: {width} action bits, {size} bytes for Flow",
+                filename(uri)
+            );
+            assert!(size < 2 * 1024 * 1024);
+            let section = overview
+                .iter()
+                .position(|r| r["label"] == "Bit assignments")
+                .unwrap();
+            assert_eq!(overview[section]["detail"], width.to_string());
+            let mut query = graph_params(&n, uri, "cps_actions;");
+            let graph = advance(&n, &mut query, "cps_actions_o");
+            assert!(graph.iter().any(|r| r["label"] == "Bit assignments"
+                && r["detail"].as_str().and_then(|s| s.parse::<usize>().ok()) == Some(width)));
+            assert!(graph.len() < 70);
+            let graph_bytes = serde_json::to_vec(&graph).unwrap().len();
+            assert!(graph_bytes < 64 * 1024);
+            let all = advance(&n, &mut query, &format!("Show all {width}"));
+            assert!(serde_json::to_vec(&all).unwrap().len() < 2 * 1024 * 1024);
+            assert!(
+                all.iter()
+                    .any(|r| r["label"] == format!("cps_actions_o[{}]", width - 1))
+            );
+            println!(
+                "{}: {graph_bytes} bytes for graph preview, {} rows after expansion",
+                filename(uri),
+                all.len()
+            );
+            for bit in 0..width {
+                let row = &overview[section + 1 + bit];
+                assert!(
+                    row["label"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&format!("[{bit}] ")),
+                    "{uri} {bit}"
+                );
+                let target = row["location"]["uri"].as_str().unwrap();
+                assert!(target.starts_with(uri.rsplit_once('/').unwrap().0));
+                assert!(target.ends_with("/control/Decoder.sv"));
+            }
+            let mut selected = HashSet::new();
+            for &i in &doc.uses["cps_actions"] {
+                if doc.text(i + 1) == "["
+                    && doc.text(i + 3) == "]"
+                    && let Ok(bit) = doc.text(i + 2).parse::<usize>()
+                    && selected.insert(bit)
+                {
+                    let target = n.query(
+                        "textDocument/definition",
+                        &json!({"textDocument":{"uri":uri},
+                        "position":doc.position(doc.tokens[i+2].start)}),
+                    );
+                    assert_eq!(
+                        target,
+                        overview[section + 1 + bit]["location"],
+                        "{uri} [{bit}]"
+                    );
+                }
+            }
+            println!(
+                "{}: verified {} distinct select jumps",
+                filename(uri),
+                selected.len()
+            );
+            let wiring = trace_at(&n, uri, "Decoder inst_Decoder");
+            assert!(
+                wiring
+                    .iter()
+                    .any(|r| r["kind"] == "input" && r["label"] == "clock")
+            );
+            let checks = n.checks(uri, doc);
+            let issues = &checks[0]["detail"];
+            println!("{}: {} issues in connection checks", filename(uri), issues);
+            assert!(
+                checks
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["label"] == "inst_Decoder" && r["meter"] == 100)
+            );
+            if filename(uri) == "TOP_basecore_RV.sv" {
+                let signal = trace_at(&n, uri, "cps_actions;");
+                let flow = flow_at(&n, uri, "cps_actions;");
+                assert!(flow.iter().any(|r| r["label"] == "fu_alu1_arg1"));
+                assert!(flow.iter().any(|r| r["label"] == "Decoder.cps_actions_o"));
+                let clocks = n.clocks(uri, doc);
+                assert!(
+                    clocks
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["label"] == "Decoder")
+                );
+                assert!(flow.iter().any(|r| r["label"] == "[3] andi@stage2"));
+                let focused = flow_at(&n, uri, "cps_actions[3]");
+                assert!(focused.iter().any(|r| r["label"] == "cps_is_andi_s2"));
+                let target = &focused[0]["actions"][0]["action"]["location"];
+                let path = target["uri"].as_str().unwrap();
+                assert!(path.ends_with("/basecore_RV/control/Decoder.sv"));
+                let line = target["range"]["start"]["line"].as_u64().unwrap() as usize;
+                assert!(
+                    n.docs[path]
+                        .source
+                        .lines()
+                        .nth(line)
+                        .unwrap()
+                        .contains("assign cps_actions_o[3]")
+                );
+                let edge = flow.iter().find(|r| r["label"] == "fu_alu1_arg1").unwrap();
+                let start = edge["actions"][0]["action"]["location"]["range"]["start"]["line"]
+                    .as_u64()
+                    .unwrap() as usize;
+                assert!(
+                    doc.source
+                        .lines()
+                        .nth(start)
+                        .unwrap()
+                        .contains("assign fu_alu1_arg1")
+                );
+                assert!(
+                    signal
+                        .iter()
+                        .any(|r| r["kind"] == "write" && r["label"] == "Decoder.cps_actions_o")
+                );
+                assert!(signal.iter().any(|r| r["kind"] == "read"
+                    && r["label"].as_str().unwrap().contains("fu_alu1_arg1")));
+            }
+        }
+        for (&i, &ty) in &doc.connections {
+            total += 1;
+            if let Some(resolved) = n.resolve(uri, doc, i) {
+                found += 1;
+                if is_top {
+                    assert!(
+                        resolved.uri.starts_with(uri.rsplit_once('/').unwrap().0),
+                        "{uri} -> {}",
+                        resolved.uri
+                    );
+                }
+            } else {
+                *misses.entry((doc.text(ty), doc.text(i))).or_default() += 1;
+            }
+        }
+    }
+    println!(
+        "{modules} modules, {found}/{total} named connections resolved; {} distinct misses",
+        misses.len()
+    );
+    println!("{:?}", misses.iter().take(12).collect::<Vec<_>>());
+    println!("{edge_count} edge controls, {invalid_count} invalid selects");
+    assert!(top >= 3);
+    assert!(found * 100 >= total * 98 && total > 1000);
+}
+
+#[test]
+fn workspace_search_and_comma_declarations() {
+    let mut n = fixture();
+    let result = n.request("workspace/symbol", &json!({"query":"SUM"}));
+    assert_eq!(result[0]["name"], "sum");
+    assert_eq!(result[0]["location"]["uri"], TOP);
+    let hover = at(&mut n, TOP, "sum)", "textDocument/hover");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("wire [31:0] sum")
+    );
+}
+
+#[test]
+fn connected_signal_is_a_jump_in_both_directions() {
+    let mut n = fixture();
+    for (needle, destination, peer) in [
+        ("in_data", TOP, "top.data"),
+        ("data),", CHILD, "alu.in_data"),
+    ] {
+        let rows = at(&mut n, TOP, needle, "vtcode/inspect");
+        let target = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["detail"] == "connected")
+            .unwrap();
+        assert_eq!(target["label"], peer);
+        assert_eq!(target["location"]["uri"], destination);
+        let hover = at(&mut n, TOP, needle, "textDocument/hover");
+        assert!(hover["contents"]["value"].as_str().unwrap().contains(peer));
+    }
+}
+
+fn trace_at(n: &Navigator, uri: &str, needle: &str) -> Vec<Value> {
+    let doc = &n.docs[uri];
+    let pos = doc.position(doc.source.find(needle).unwrap());
+    n.query(
+        "vtcode/inspect",
+        &json!({"view":"trace","textDocument":{"uri":uri},"position":pos}),
+    )
+    .as_array()
+    .unwrap()
+    .clone()
+}
+
+#[test]
+fn trace_follows_directions_and_cross_file_connections() {
+    let n = fixture();
+    let data = trace_at(&n, TOP, "data, sum");
+    assert!(
+        data.iter().any(
+            |r| r["kind"] == "write" && r["label"].as_str().unwrap().starts_with("assign data")
+        )
+    );
+    assert!(
+        data.iter()
+            .any(|r| r["kind"] == "read" && r["label"] == "alu.in_data")
+    );
+    let sum = trace_at(&n, TOP, "sum;");
+    assert!(
+        sum.iter()
+            .any(|r| r["kind"] == "write" && r["label"] == "alu.out_data")
+    );
+    let parents = trace_at(&n, CHILD, "in_data");
+    assert!(
+        parents
+            .iter()
+            .any(|r| r["label"] == "u_alu · data" && r["location"]["uri"] == TOP)
+    );
+    let ports = trace_at(&n, TOP, "u_alu");
+    assert!(
+        ports
+            .iter()
+            .any(|r| r["label"] == "Named ports" && r["detail"] == "3")
+    );
+    assert!(
+        ports
+            .iter()
+            .any(|r| r["kind"] == "output" && r["label"] == "out_data")
+    );
+    assert!(
+        ports
+            .iter()
+            .any(|r| r["label"] == "sum" && r["location"]["range"]["start"]["line"] == 2)
+    );
+}
+
+#[test]
+fn writes_include_bit_selects_and_exclude_comparisons() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t;\nreg [7:0] q;\nalways begin\n if(q <= 3) q[2] <= 0;\n if(q == 0) q = 2;\nend\nendmodule",
+    );
+    let rows = trace_at(&n, TOP, "q;");
+    for kind in ["write", "read"] {
+        assert_eq!(
+            rows.iter().filter(|r| r["kind"] == kind).count(),
+            2,
+            "{rows:?}"
+        );
+    }
+    let ranges = n.docs[TOP].folds();
+    assert_eq!(
+        ranges,
+        json!([{"startLine":0,"endLine":6},{"startLine":2,"endLine":5}])
+    );
+}
+
+#[test]
+fn connection_checks_only_compare_known_net_widths() {
+    let mut n = fixture();
+    add(
+        &mut n,
+        TOP,
+        "module t; wire [3:0] a; alu u(.in_data(a), .clk(a), .clk(a[1]), .out_data(), .typo(a)); missing u2(); endmodule",
+    );
+    let rows = n.checks(TOP, &n.docs[TOP]);
+    let rows = rows.as_array().unwrap();
+    for label in [
+        "Width differences",
+        "Duplicate bindings",
+        "Open connections",
+        "Unresolved",
+    ] {
+        let r = rows.iter().find(|r| r["label"] == label).unwrap();
+        assert_eq!(r["detail"], if label == "Unresolved" { "2" } else { "1" });
+    }
+    assert!(
+        rows.iter()
+            .filter(|r| matches!(r["kind"].as_str(), Some("warning" | "error" | "info")))
+            .all(|r| r["location"]["uri"] == TOP)
+    );
+}
+
+#[test]
+fn completion_filters_bound_ports_and_respects_scopes() {
+    let mut n = fixture();
+    for (text, expected) in [
+        ("module t; alu u(.clk(a), .", vec!["in_data", "out_data"]),
+        ("module t; alu u(.clk(a), .out", vec!["out_data"]),
+        ("module t; alu #(.W", vec!["WIDTH"]),
+        ("module t; logic value; assign value = val", vec!["value"]),
+    ] {
+        add(&mut n, TOP, text);
+        let result = n.complete(TOP, &n.docs[TOP], 0, text.len());
+        let names: Vec<_> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expected, "{text}");
+    }
+}
+
+#[test]
+fn semantic_tokens_use_standard_roles_and_utf16_deltas() {
+    let mut n = fixture();
+    add(
+        &mut n,
+        TOP,
+        "module t;\n/* 😀 */ logic count; assign count = 0;\nendmodule",
+    );
+    let tokens = n.docs[TOP].semantic_tokens();
+    let data = tokens["data"].as_array().unwrap();
+    assert_eq!(data.len(), 15);
+    assert_eq!(data[0..5], *json!([0, 7, 1, 0, 1]).as_array().unwrap());
+    assert_eq!(data[5..10], *json!([1, 15, 5, 5, 1]).as_array().unwrap());
+    assert_eq!(data[10..15], *json!([0, 14, 5, 5, 0]).as_array().unwrap());
+    let hover = at(&mut n, TOP, "count;", "textDocument/hover");
+    assert_eq!(hover["vtcodeRows"][0]["kind"], "signal");
+}
+
+fn flow_at(n: &Navigator, uri: &str, needle: &str) -> Vec<Value> {
+    let doc = &n.docs[uri];
+    let position = doc.position(doc.source.find(needle).unwrap());
+    n.query(
+        "vtcode/inspect",
+        &json!({"view":"flow","textDocument":{"uri":uri},"position":position}),
+    )
+    .as_array()
+    .unwrap()
+    .clone()
+}
+
+#[test]
+fn flow_is_lazy_scope_local_and_refreshes_after_edits() {
+    let mut n = Navigator::default();
+    let src = "module example(input logic a,b,sel, output logic y); logic tmp, q; assign tmp = sel ? a : b; always @(posedge sel) q <= tmp; assign y = tmp | tmp; endmodule\nmodule other; logic tmp, z; assign z = tmp; endmodule";
+    add(&mut n, TOP, src);
+    assert!(n.docs[TOP].flow.get().is_none());
+    let rows = flow_at(&n, TOP, "tmp,");
+    assert!(n.docs[TOP].flow.get().is_some());
+    for name in ["sel", "a", "b", "y", "q"] {
+        let edges: Vec<_> = rows.iter().filter(|r| r["label"] == name).collect();
+        assert_eq!(edges.len(), 1, "{rows:?}");
+        assert_eq!(edges[0]["actions"][0]["action"]["location"]["uri"], TOP);
+    }
+    assert!(rows.iter().all(|r| r["label"] != "z"));
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "q" && r["kind"] == "register")
+    );
+    let start = src.find("sel ?").unwrap();
+    n.update(
+        Update {
+            uri: TOP.into(),
+            version: Some(2),
+            range: Some([start, start + 11]),
+        },
+        "b",
+    );
+    let _ = def(&mut n, "tmp,");
+    assert!(n.docs[TOP].flow.get().is_none());
+    let updated = flow_at(&n, TOP, "tmp,");
+    assert!(updated.iter().all(|r| r["label"] != "a"));
+    assert!(updated.iter().any(|r| r["label"] == "b"));
+}
+
+#[test]
+fn flow_crosses_instance_ports_with_working_return_targets() {
+    let n = fixture();
+    let local = flow_at(&n, TOP, "data, sum");
+    assert!(
+        local
+            .iter()
+            .any(|r| r["label"] == "alu.in_data" && r["location"]["uri"] == CHILD)
+    );
+    let remote = flow_at(&n, CHILD, "in_data");
+    assert!(
+        remote
+            .iter()
+            .any(|r| r["label"] == "out_data" && r["kind"] == "downstream")
+    );
+    let home = remote.iter().find(|r| r["location"]["uri"] == TOP).unwrap();
+    assert_eq!(
+        home["actions"][0]["action"]["location"]["range"]["start"]["line"],
+        2
+    );
+    let at = &home["location"]["range"]["start"];
+    let result = n.query(
+        "textDocument/definition",
+        &json!({"textDocument":{"uri":TOP},"position":at}),
+    );
+    assert_eq!(result["uri"], TOP);
+    assert_eq!(result["range"]["start"]["line"], 2);
+}
+
+#[test]
+fn module_template_is_ordered_and_keeps_only_the_interface() {
+    let mut n = fixture();
+    let items = at(&mut n, TOP, "u_alu", "vtcode/inspect");
+    let template = items[1]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["title"] == "instance template")
+        .unwrap();
+    assert_eq!(
+        template["action"]["copy"],
+        "alu #(\n    .WIDTH(WIDTH)\n) u_alu (\n    .clk(clk),\n    .in_data(in_data),\n    .out_data(out_data)\n);"
+    );
+}
+
+#[test]
+fn literal_inspection_handles_width_sign_unknowns_and_truncation() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t; assign a=8'shF_F; assign b=4'h12; assign c=8'bxx00_zz11; endmodule",
+    );
+    let items = at(&mut n, TOP, "8'sh", "vtcode/inspect");
+    assert_eq!(items[1]["label"], "-1");
+    assert_eq!(items[2]["label"], "255");
+    assert_eq!(items[4]["actions"][0]["action"]["copy"], "11111111");
+    let hover = at(&mut n, TOP, "4'h12", "textDocument/hover");
+    assert!(
+        hover["contents"]
+            .as_str()
+            .unwrap()
+            .contains("High bits truncated")
+    );
+    let unknown = at(&mut n, TOP, "8'bxx", "textDocument/hover");
+    assert!(
+        unknown["contents"]
+            .as_str()
+            .unwrap()
+            .contains("High impedance")
+    );
+    assert!(literals::describe("256'h1", "vtcode/inspect").is_none());
+    assert!(literals::describe("0'sd5", "textDocument/hover").is_none());
+}
+
+#[test]
+fn hints_are_scoped_to_single_bindings_and_the_requested_viewport() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input clk, input [7:0] a, output [7:0] y); endmodule",
+    );
+    add(
+        &mut n,
+        TOP,
+        "module t;\n alu u(\n .clk(clk),\n .a(data),\n .y());\n alu v(.clk(clk), .a(data), .y());\nendmodule",
+    );
+    let hints=n.query("textDocument/inlayHint",&json!({"textDocument":{"uri":TOP},"range":{"start":{"line":3,"character":0},"end":{"line":6,"character":0}}}));
+    assert_eq!(hints.as_array().unwrap().len(), 2);
+    assert_eq!(hints[0]["label"], "→ in · 8b");
+    assert_eq!(hints[0]["position"]["line"], 3);
+    assert_eq!(hints[1]["label"], "← out · open");
+}
+
+#[test]
+fn omitted_inputs_skip_wildcards_and_unfinished_instances() {
+    let mut n = fixture();
+    for (instance, expected) in [
+        ("alu u(.clk(clk));", true),
+        ("alu u(.clk(clk), .*);", false),
+        ("alu u(.clk(clk),", false),
+        ("alu u(clk,x,y);", false),
+    ] {
+        add(&mut n, TOP, &format!("module top; {instance} endmodule"));
+        let checks = n.checks(TOP, &n.docs[TOP]);
+        let issue = checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["label"] == "u.in_data");
+        assert_eq!(issue.is_some(), expected, "{instance}");
+        if let Some(item) = issue {
+            assert_eq!(item["actions"][0]["action"]["location"]["uri"], CHILD);
+            assert_eq!(item["actions"][1]["action"]["copy"], ".in_data(in_data)");
+        }
+    }
+}
+
+#[test]
+fn implicit_named_ports_have_a_local_and_a_remote_endpoint() {
+    let mut n = fixture();
+    add(&mut n, TOP, "module top(input clk); alu u(.clk); endmodule");
+    assert_eq!(def(&mut n, "clk); endmodule")["uri"], CHILD);
+    let hover = at(&mut n, TOP, "clk); endmodule", "textDocument/hover");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("top.clk")
+    );
+    let refs = at(&mut n, TOP, "clk); alu", "textDocument/references");
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert!(
+        flow_at(&n, TOP, "clk); alu")
+            .iter()
+            .any(|r| r["label"] == "alu.clk")
+    );
+    assert!(
+        trace_at(&n, TOP, "clk); alu")
+            .iter()
+            .any(|r| r["kind"] == "read" && r["label"] == "alu.clk")
+    );
+}
+
+#[test]
+fn follow_literal_selects_through_reversed_and_offset_bindings() {
+    let mut n = Navigator::default();
+    let src = "module top; wire [15:8] bus; alu u(.data(bus[13:10])); wire y; assign y = bus[11]; wire z; assign z = bus[12]; endmodule";
+    add(&mut n, TOP, src);
+    let child = "module alu(output [0:3] data, input enable);\n// bit two\nassign data[2]=enable;\nassign data[1]=0;\nendmodule";
+    add(&mut n, CHILD, child);
+    assert_eq!(def(&mut n, "bus[11]")["uri"], TOP);
+    let target = def(&mut n, "11]");
+    assert_eq!(target["uri"], CHILD);
+    assert_eq!(target["range"]["start"]["line"], 2);
+    let hover = at(&mut n, TOP, "11]", "textDocument/hover");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("bit two")
+    );
+    let rows = flow_at(&n, TOP, "bus[11]");
+    assert!(rows.iter().any(|r| r["label"] == "enable"));
+    assert!(
+        rows.iter()
+            .all(|r| !r["label"].as_str().unwrap().contains("bus[12]"))
+    );
+    assert_eq!(rows[0]["actions"][0]["action"]["location"], target);
+    let offset = child.find("2]").unwrap();
+    n.update(
+        Update {
+            uri: CHILD.into(),
+            version: Some(2),
+            range: Some([offset, offset + 1]),
+        },
+        "0",
+    );
+    assert_eq!(def(&mut n, "11]")["uri"], TOP);
+    assert_eq!(def(&mut n, "12]")["uri"], CHILD);
+}
+
+#[test]
+fn partial_or_multiple_drivers_do_not_steal_definition() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t; wire [7:0] bus;\nassign bus[3:0]=4'd1;\nassign bus[1]=1'b0;\nwire [7:0] y = bus[7:0]; wire a=bus[1]; wire b=bus[2]; endmodule",
+    );
+    for needle in ["7:0]; wire a", "1]; wire b"] {
+        assert_eq!(def(&mut n, needle)["range"]["start"]["line"], 0);
+    }
+    assert_eq!(def(&mut n, "2];")["range"]["start"]["line"], 1);
+    let rows = trace_at(&n, TOP, "bus[1]; wire b");
+    assert_eq!(rows.iter().filter(|r| r["kind"] == "write").count(), 2);
+}
+
+#[test]
+fn invalid_selects_skip_arrays_and_dynamic_indices() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t; wire [0:7] bus; wire [3:0] arr[0:31]; wire [N:0] unknown; assign a=bus[8] | bus[5:3] | bus[3:5] | arr[7] | unknown[42] | bus[idx]; endmodule",
+    );
+    let rows = n.checks(TOP, &n.docs[TOP]);
+    let warnings: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "warning")
+        .map(|r| r["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(warnings, ["bus[8]", "bus[5:3]"]);
+    let hover = at(&mut n, TOP, "bus[8]", "textDocument/hover");
+    assert_eq!(hover["vtcodeRows"][1]["kind"], "warning");
+}
+
+#[test]
+fn clocked_writes_track_branch_conditions_and_scope() {
+    let mut n = Navigator::default();
+    let src = "module m(input clk, rst_n, en, d, output logic q); logic plain;
+always_ff @(posedge clk or negedge rst_n) begin : ff
+ if(!rst_n) q <= 0;
+ else if(en) begin
+   if (d <= q) q <= d;
+ end
+end
+always_comb plain = q;
+endmodule
+module other(input clk, output reg q); always @(negedge clk) q <= 1; endmodule";
+    add(&mut n, TOP, src);
+    let doc = &n.docs[TOP];
+    assert!(doc.clocks.get().is_none());
+    let clocks = n.query(
+        "vtcode/sidebar",
+        &json!({"view":"clocks","textDocument":{"uri":TOP}}),
+    );
+    assert!(doc.clocks.get().is_some());
+    assert_eq!(clocks[1]["detail"], "2");
+    assert_eq!(clocks[2]["detail"], "2");
+    assert_eq!(clocks[4]["actions"][2]["title"], "Go to rst_n");
+    assert!(!clocks.to_string().contains("plain"));
+    let trace = trace_at(&n, TOP, "q); logic");
+    assert_eq!(trace.iter().filter(|r| r["kind"] == "register").count(), 2);
+    for label in [
+        "posedge clk or negedge rst_n",
+        "!rst_n",
+        "!(!rst_n)",
+        "en",
+        "d <= q",
+    ] {
+        assert!(
+            trace.iter().any(|r| r["label"] == label),
+            "{label}: {trace:?}"
+        );
+    }
+    assert!(trace.iter().all(|r| r["label"] != "negedge clk"));
+    let hover = at(&mut n, TOP, "q); logic", "textDocument/hover");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("posedge clk")
+    );
+    let hover = at(&mut n, TOP, "plain;", "textDocument/hover");
+    assert!(!hover.to_string().contains("posedge"));
+    add(
+        &mut n,
+        TOP,
+        &src.replace("always_ff @(posedge clk or negedge rst_n)", "always_comb"),
+    );
+    assert!(n.docs[TOP].clocks.get().is_none());
+    assert!(
+        !trace_at(&n, TOP, "q); logic")
+            .iter()
+            .any(|r| r["kind"] == "clock")
+    );
+}
+
+#[test]
+fn clock_child_navigation_and_case_loops_handle_partial_source() {
+    let mut n = Navigator::default();
+    add(&mut n, TOP, "module t; alu a(); alu b(); endmodule");
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input clk, state); reg [3:0] q; reg v;
+always @(posedge clk) begin
+  case (state)
+  1: for (int i=0;i<4;i=i+1) q[i]<=1;
+  default: v<=0;
+  endcase
+end
+endmodule
+module other; always_ff @(posedge clk) begin if (",
+    );
+    let child = n.clocks(TOP, &n.docs[TOP]);
+    assert_eq!(child[4]["label"], "alu · a");
+    assert_eq!(child[5]["label"], "alu · b");
+    assert_eq!(child[4]["location"]["uri"], CHILD);
+    assert_eq!(child[4]["location"]["range"]["start"]["line"], 1);
+    assert_eq!(child.as_array().unwrap().len(), 6);
+    assert!(n.docs[CHILD].clocks.get().is_none());
+    let rows = n.clocks(CHILD, &n.docs[CHILD]);
+    assert_eq!(rows[2]["detail"], "2", "{rows}");
+}
+
+#[test]
+fn bit_index_references_are_narrower_than_bus_references() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t; wire [7:0] bus;
+alu u(.y(bus));
+wire x = bus[2];
+wire [2:0] y = bus[4:2];
+wire z = bus[5];
+endmodule",
+    );
+    add(
+        &mut n,
+        CHILD,
+        "module alu(output [7:0] y);
+ assign y[2]=0;
+ assign y[5]=1;
+endmodule",
+    );
+    let refs = at(&mut n, TOP, "2];", "textDocument/references");
+    assert_eq!(refs.as_array().unwrap().len(), 5);
+    assert_eq!(refs[0]["uri"], CHILD);
+    assert_eq!(refs[0]["range"]["start"]["line"], 1);
+    let doc = &n.docs[TOP];
+    let refs = n.query(
+        "textDocument/references",
+        &json!({"position":doc.position(doc.source.find("2];").unwrap()),
+        "context":{"includeDeclaration":false},"textDocument":{"uri":TOP}}),
+    );
+    assert_eq!(refs.as_array().unwrap().len(), 4);
+    let hl = at(&mut n, TOP, "2];", "textDocument/documentHighlight");
+    assert_eq!(hl.as_array().unwrap().len(), 4);
+    assert_eq!(hl[2]["range"]["end"]["character"], 15);
+    assert_eq!(hl[3]["range"]["start"]["line"], 3);
+    let full = at(&mut n, TOP, "bus[2]", "textDocument/documentHighlight");
+    assert_eq!(full.as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn port_checks_and_hints_compare_only_known_select_widths() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t; wire [15:0] bus;
+alu u(
+ .a(bus[3:0]),
+ .b(bus[10:3]),
+ .c(bus[3:0] + 1),
+ .d(bus[N:0]));
+endmodule",
+    );
+    add(&mut n, CHILD, "module alu(input [7:0] a,b,c,d); endmodule");
+    let hints=n.query("textDocument/inlayHint",&json!({"textDocument":{"uri":TOP},"range":{"start":{"line":0,"character":0},"end":{"line":6,"character":0}}}));
+    assert_eq!(hints[0]["label"], "→ in · 8b vs 4b");
+    for i in 1..4 {
+        assert_eq!(hints[i]["label"], "→ in · 8b");
+    }
+    let checks = n.checks(TOP, &n.docs[TOP]);
+    assert_eq!(checks[0]["detail"], "1");
+    assert_eq!(checks[5]["actions"][0]["action"]["location"]["uri"], CHILD);
+}
+
+#[test]
+fn clock_bindings_distinguish_repeated_instances_and_compound_events() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t(input sys, aux); alu u(.clk(sys)); alu v(.clk(aux)); endmodule",
+    );
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input clk); reg q; always @(posedge clk) q<=0; endmodule",
+    );
+    let clocks = n.clocks(TOP, &n.docs[TOP]);
+    let titles: Vec<_> = clocks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "section")
+        .map(|r| r["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        titles.contains(&"posedge sys · children") && titles.contains(&"posedge aux · children")
+    );
+    assert_eq!(clocks[4]["actions"][1]["action"]["location"]["uri"], TOP);
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input clk,rst); reg q; always @(posedge clk or negedge rst) q<=0; endmodule",
+    );
+    let clocks = n.clocks(TOP, &n.docs[TOP]);
+    assert_eq!(clocks[3]["label"], "Other child controls");
+}
+
+#[test]
+fn bit_rows_preserve_multiline_metadata_and_exact_rhs() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t(input a,b,output [7:0] y);
+// Bit 7: enable
+// Instructions: long_instruction_name,
+//   second,
+//   third,
+//   fourth
+// Effects: q
+assign y[7] = f(a,b), y[6] = a;
+endmodule",
+    );
+    let rows = flow_at(&n, TOP, "y);");
+    let bit = rows
+        .iter()
+        .find(|r| r["label"] == "[7] long_instruction_name, second, third, fourth")
+        .unwrap();
+    assert_eq!(bit["actions"][0]["action"]["copy"], "f(a,b)");
+    let rows = flow_at(&n, TOP, "y[7]");
+    assert!(rows.iter().any(|r| r["label"] == "Effects: q"));
+    assert!(rows.iter().all(|r| r["label"] != "y"));
+}
+
+#[test]
+fn partial_event_and_select_edits_are_safe() {
+    let mut n = Navigator::default();
+    let source = "module t(input clk,en, output reg [7:0] bus); always_ff @(posedge clk) begin if (en) bus[3:0] <= bus[7:4]; else bus[2] <= 0; end endmodule";
+    for i in 0..=source.len() {
+        add(&mut n, TOP, &source[..i]);
+        let d = &n.docs[TOP];
+        n.clocks(TOP, d);
+        n.checks(TOP, d);
+        if i > 0 {
+            let params =
+                json!({"textDocument":{"uri":TOP},"view":"flow","position":d.position(i-1)});
+            n.query("vtcode/inspect", &params);
+            n.query("textDocument/hover", &params);
+        }
+    }
+}
+
+fn graph_params(n: &Navigator, uri: &str, needle: &str) -> Value {
+    let d = &n.docs[uri];
+    json!({"view":"graph","textDocument":{"uri":uri},"position":d.position(d.source.find(needle).unwrap()),"trail":[],"expanded":[]})
+}
+fn graph_rows(n: &Navigator, q: &Value) -> Vec<Value> {
+    n.query("vtcode/inspect", q).as_array().unwrap().clone()
+}
+fn advance(n: &Navigator, q: &mut Value, label: &str) -> Vec<Value> {
+    let rows = graph_rows(n, q);
+    let next = rows
+        .iter()
+        .find(|r| r["label"] == label && r["navigation"]["push"].is_string())
+        .unwrap_or_else(|| panic!("missing {label} in {rows:?}"));
+    q["trail"]
+        .as_array_mut()
+        .unwrap()
+        .push(next["navigation"]["push"].clone());
+    graph_rows(n, q)
+}
+
+#[test]
+fn graph_follows_concrete_instance_through_nested_modules() {
+    let mut n = Navigator::default();
+    let leaf = "file:///ws/core/leaf.sv";
+    add(
+        &mut n,
+        leaf,
+        "module leaf(input i,output o); assign o=i; endmodule",
+    );
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input a,output y); leaf sub(.i(a),.o(y)); endmodule",
+    );
+    add(
+        &mut n,
+        TOP,
+        "module top(input x,z, output sum,prod); alu first(.a(x),.y(sum)); alu second(.a(z),.y(prod)); endmodule",
+    );
+    let mut q = graph_params(&n, TOP, "prod)");
+    assert!(n.docs[CHILD].flow.get().is_none());
+    graph_rows(&n, &q);
+    assert!(n.docs[CHILD].flow.get().is_none());
+    assert!(n.docs[leaf].wiring.get().is_none());
+    for name in ["y", "o", "i", "a"] {
+        advance(&n, &mut q, name);
+    }
+    let rows = graph_rows(&n, &q);
+    assert!(rows.iter().any(|r| r["label"] == "z"));
+    assert!(!rows.iter().any(|r| r["label"] == "x"));
+    let focus = rows.iter().find(|r| r["kind"] == "focus").unwrap();
+    assert!(
+        focus["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"]["copy"] == "second.a")
+    );
+    let rows = graph_rows(&n, &graph_params(&n, CHILD, "a,output"));
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "x" && r["detail"] == "first")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "z" && r["detail"] == "second")
+    );
+    let rows = graph_rows(&n, &graph_params(&n, TOP, "a(z)"));
+    assert!(rows.iter().any(|r| r["label"] == "z"));
+    assert!(!rows.iter().any(|r| r["label"] == "x"));
+}
+
+#[test]
+fn graph_expands_only_requested_paths_and_stops_at_feedback() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module t(input clk,en); reg a; wire b,c; always_ff @(posedge clk) if(en) a<=b; assign b=c; assign c=a; endmodule",
+    );
+    let mut q = graph_params(&n, TOP, "a;");
+    let rows = graph_rows(&n, &q);
+    assert!(rows.iter().any(|r| r["label"] == "posedge clk"));
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "en" && r["kind"] == "control")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "b" && r["kind"] == "register")
+    );
+    for (depth, name) in [(0, "b"), (1, "c")] {
+        let rows = graph_rows(&n, &q);
+        let branch = rows
+            .iter()
+            .find(|r| {
+                r["label"] == name
+                    && r["depth"].as_u64().unwrap_or_default() == depth
+                    && r["branch"].is_string()
+            })
+            .unwrap()["branch"]
+            .clone();
+        q["expanded"].as_array_mut().unwrap().push(branch);
+    }
+    let rows = graph_rows(&n, &q);
+    assert!(rows.iter().any(|r| r["label"] == "a"
+        && r["kind"] == "cycle"
+        && r["depth"] == 2
+        && r["branch"].is_null()));
+    assert_eq!(rows.iter().filter(|r| r["label"] == "c").count(), 2);
+    q["expanded"] = json!([]);
+    advance(&n, &mut q, "b");
+    let rows = advance(&n, &mut q, "c");
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "a" && r["kind"] == "cycle" && r["navigation"]["back"] == 2)
+    );
+}
+
+#[test]
+fn graph_token_invalidation_and_incomplete_netlists() {
+    let mut n = Navigator::default();
+    let src = "module t(input [7:0] bus,output q); assign q=bus[4]; endmodule";
+    add(&mut n, TOP, src);
+    let mut q = graph_params(&n, TOP, "q);");
+    advance(&n, &mut q, "bus[4]");
+    add(&mut n, TOP, src);
+    assert!(graph_rows(&n, &q).iter().any(|r| r["kind"] == "focus"));
+    let i = src.find("4]").unwrap();
+    n.update(
+        Update {
+            uri: TOP.into(),
+            version: Some(2),
+            range: Some([i, i + 1]),
+        },
+        "3",
+    );
+    assert_eq!(graph_rows(&n, &q)[0]["kind"], "warning");
+    q["trail"] = json!([]);
+    assert!(graph_rows(&n, &q).iter().any(|r| r["label"] == "bus[3]"));
+    q["trail"] = json!(["malformed"]);
+    assert_eq!(graph_rows(&n, &q)[1]["navigation"]["back"], 1);
+    let src = "module t(input [3:0] bus); alu u(.a(bus[2:1]),.b(bus[3] & bus[1])); endmodule";
+    for i in 0..=src.len() {
+        add(&mut n, TOP, &src[..i]);
+        if src[..i].contains("bus") {
+            graph_rows(&n, &graph_params(&n, TOP, "bus"));
+        }
+    }
+}
+
+#[test]
+fn graph_fanout_is_bounded_until_explicit_expansion() {
+    let mut n = Navigator::default();
+    let mut src = String::from("module t(input shared);\n");
+    for i in 0..350 {
+        src.push_str(&format!("wire v{i}; assign v{i}=shared;\n"));
+    }
+    src.push_str("endmodule");
+    add(&mut n, TOP, &src);
+    let mut q = graph_params(&n, TOP, "shared");
+    let rows = graph_rows(&n, &q);
+    assert!(rows.len() < 20);
+    assert!(serde_json::to_vec(&rows).unwrap().len() < 20000);
+    let rows = advance(&n, &mut q, "Show all 350");
+    assert_eq!(
+        rows.iter().filter(|r| r["kind"] == "downstream").count(),
+        350
+    );
+}
+
+#[test]
+fn graph_bit_numbering_survives_registers_and_aliases() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module top(input [7:0] src,input clk); wire [15:8] bus; alu u(.d(src[6:3]),.y(bus[13:10]),.clk(clk)); wire result=bus[11]; endmodule",
+    );
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input [0:3] d, output [0:3] y,input clk); reg [3:0] q; always @(posedge clk) q<=d; assign y=q; endmodule",
+    );
+    let mut q = graph_params(&n, TOP, "11]");
+    for name in ["y[2]", "q[1]", "d[2]", "src[4]"] {
+        let rows = advance(&n, &mut q, name);
+        assert!(
+            rows.iter()
+                .any(|r| r["kind"] == "focus" && r["label"] == name)
+        );
+    }
+    let rows = graph_rows(&n, &q);
+    let focus = rows.iter().find(|r| r["kind"] == "focus").unwrap();
+    let text = focus["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["title"] == "trace history")
+        .unwrap()["action"]["copy"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("u.q[1]") && text.contains("top.src[4]") && text.lines().count() == 5);
+    add(
+        &mut n,
+        CHILD,
+        "module alu(input [0:3] d, output [0:3] y,input clk); assign y=d+1; endmodule",
+    );
+    let mut q = graph_params(&n, TOP, "bus[11]");
+    let rows = advance(&n, &mut q, "y[2]");
+    assert!(rows.iter().any(|r| r["label"] == "d"));
+    assert!(rows.iter().all(|r| r["label"] != "d[2]"));
+}

@@ -1,0 +1,30 @@
+{
+  "id": "vtcode.verilog",
+  "name": "Verilog Navigator",
+  "version": "0.5.0",
+  "description": "Explore Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
+  "apiVersion": "3",
+  "main": "verilog.wasm",
+  "languageServer": {
+    "language": "verilog",
+    "filePatterns": ["*.v", "*.sv", "*.vh", "*.svh", "*.V", "*.SV", "*.VH", "*.SVH"],
+    "workspaceFiles": true
+  },
+  "editorContextMenu": [
+    { "title": "Trace signal or instance", "when": "word", "action": { "view": "trace" } },
+    { "title": "Open signal graph", "when": "word", "action": { "view": "graph" } },
+    { "title": "Explore signal flow", "when": "word", "action": { "view": "flow" } },
+    { "title": "Inspect design", "action": { "view": "design" } },
+    { "title": "Explore clocked logic", "action": { "view": "clocks" } },
+    { "title": "Check connections", "action": { "view": "checks" } }
+  ],
+  "sidebarViews": [
+    { "id": "design", "title": "Verilog · Design" },
+    { "id": "trace", "title": "Verilog · Trace" },
+    { "id": "flow", "title": "Verilog · Flow" },
+    { "id": "graph", "title": "Verilog · Graph" },
+    { "id": "clocks", "title": "Verilog · Clocks", "inspect": false },
+    { "id": "hierarchy", "title": "Verilog · Tree", "inspect": false },
+    { "id": "checks", "title": "Verilog · Checks", "inspect": false }
+  ]
+}

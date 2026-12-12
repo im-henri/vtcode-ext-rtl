@@ -1,0 +1,499 @@
+mod bits;
+mod clocks;
+mod features;
+mod flow;
+mod literals;
+mod network;
+mod syntax;
+#[cfg(test)]
+mod tests;
+mod trace;
+mod views;
+
+use percent_encoding::percent_decode_str;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use syntax::{Decl, Document};
+use vtcode_extension_api::language::{LanguageServer, Update};
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn vtcode_activate() -> i32 {
+    0
+}
+
+vtcode_extension_api::language_server!(Navigator);
+
+#[derive(Default)]
+pub struct Navigator {
+    docs: HashMap<String, Document>,
+    globals: HashMap<String, Vec<String>>,
+    dirty: HashSet<String>,
+    routes: std::cell::OnceCell<network::Workspace>,
+    revision: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Symbol<'a> {
+    uri: &'a str,
+    doc: &'a Document,
+    decl: &'a Decl,
+}
+
+impl<'a> Symbol<'a> {
+    fn name(self) -> &'a str {
+        self.doc.text(self.decl.name)
+    }
+    fn location(self) -> Value {
+        location(self.uri, self.doc, self.decl.name)
+    }
+    fn owner(self) -> Option<&'a str> {
+        let decl = self.doc.scopes[self.decl.scope].owner?;
+        Some(self.doc.text(self.doc.decls[decl].name))
+    }
+    fn info(self) -> String {
+        let owner = self
+            .owner()
+            .map(|name| format!("{name} · "))
+            .unwrap_or_default();
+        let kind = self.decl.kind;
+        let width = width(&self.doc.signature(self.decl))
+            .map(|bits| format!(" · {bits} bits"))
+            .unwrap_or_default();
+        format!("{owner}{kind}{width}")
+    }
+    fn hover(self) -> Value {
+        let signature = self.doc.signature(self.decl);
+        let file = filename(self.uri);
+        let line = self.doc.line(self.decl.name) + 1;
+        let info = self.info();
+        let note = self.doc.source[..self.doc.tokens[self.decl.prefix].start]
+            .lines()
+            .rev()
+            .find(|s| !s.trim().is_empty())
+            .and_then(|s| s.trim().strip_prefix("//"))
+            .map(str::trim)
+            .filter(|s| s.chars().any(|c| c.is_alphabetic()))
+            .unwrap_or("");
+        let note = if note.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", note.chars().take(180).collect::<String>())
+        };
+        let mut rows = vec![
+            json!({"kind":self.decl.kind,"label":self.name(),"detail":info}),
+            json!({"kind":"code","label":signature}),
+            json!({"kind":"file","label":format!("{file}:{line}")}),
+        ];
+        if !note.is_empty() {
+            rows.push(json!({"kind":"reference","label":note.split_whitespace().collect::<Vec<_>>().join(" ")}));
+        }
+        json!({"contents":{"kind":"plaintext","value":format!("{signature}\n{info}\n{file}:{line}{note}")},"vtcodeRows":rows})
+    }
+}
+
+fn filename(uri: &str) -> String {
+    percent_decode_str(uri.rsplit('/').next().unwrap_or(uri))
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn width(signature: &str) -> Option<u64> {
+    let (_, range) = signature.split_once('[')?;
+    let (a, b) = range.split_once(']')?.0.split_once(':')?;
+    a.trim()
+        .parse::<i64>()
+        .ok()?
+        .abs_diff(b.trim().parse::<i64>().ok()?)
+        .checked_add(1)
+}
+
+fn location(uri: &str, doc: &Document, i: usize) -> Value {
+    json!({"uri":uri,"range":doc.range(i)})
+}
+
+fn file_location(uri: &str) -> Value {
+    let start = json!({"line":0,"character":0});
+    json!({"uri":uri,"range":{"start":start,"end":start}})
+}
+
+fn affinity(a: &str, b: &str) -> usize {
+    a.split('/')
+        .zip(b.split('/'))
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+impl Navigator {
+    fn remove_globals(&mut self, uri: &str) {
+        if let Some(doc) = self.docs.get(uri) {
+            for name in doc.scopes[0].symbols.keys() {
+                if let Some(files) = self.globals.get_mut(name) {
+                    files.retain(|file| file != uri);
+                    if files.is_empty() {
+                        self.globals.remove(name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse(&mut self, uri: String, source: String) {
+        self.routes.take();
+        self.revision += 1;
+        self.remove_globals(&uri);
+        let doc = Document::parse(source);
+        for name in doc.scopes[0].symbols.keys() {
+            self.globals
+                .entry(name.clone())
+                .or_default()
+                .push(uri.clone());
+        }
+        self.docs.insert(uri, doc);
+    }
+
+    fn include<'a>(&'a self, uri: &str, quoted: &str) -> Option<&'a str> {
+        let name = quoted
+            .strip_prefix('"')?
+            .strip_suffix('"')?
+            .replace('\\', "/");
+        if name.is_empty() || name.starts_with('/') {
+            return None;
+        }
+        let path = percent_decode_str(uri).decode_utf8_lossy();
+        let mut parts: Vec<_> = path.split('/').collect();
+        parts.pop();
+        for part in name.split('/') {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                part => parts.push(part),
+            }
+        }
+        let full = parts.join("/");
+        let suffix = format!("/{name}");
+        self.docs
+            .keys()
+            .filter_map(|file| {
+                let decoded = percent_decode_str(file).decode_utf8_lossy();
+                if decoded == full {
+                    Some((usize::MAX, file.as_str()))
+                } else if decoded.ends_with(&suffix) {
+                    Some((affinity(uri, file), file.as_str()))
+                } else {
+                    None
+                }
+            })
+            .max()
+            .map(|(_, uri)| uri)
+    }
+
+    fn global<'a>(&'a self, from: &str, name: &str) -> Option<Symbol<'a>> {
+        let candidates = self.globals.get(name)?;
+        // Explicit includes take precedence over coincidental same-name macros.
+        let included = if candidates.len() > 1 {
+            self.docs.get(from).and_then(|doc| {
+                doc.includes
+                    .iter()
+                    .filter_map(|&i| self.include(from, doc.text(i)))
+                    .find(|target| candidates.iter().any(|uri| uri == target))
+            })
+        } else {
+            None
+        };
+        let uri = included.or_else(|| {
+            candidates
+                .iter()
+                .map(String::as_str)
+                .max_by_key(|file| (affinity(from, file), *file))
+        })?;
+        let doc = self.docs.get(uri)?;
+        let decl = doc.decls.get(doc.local(0, name)?)?;
+        Some(Symbol { uri, doc, decl })
+    }
+
+    fn member<'a>(&'a self, from: &str, ty: &str, name: &str) -> Option<Symbol<'a>> {
+        let owner = self.global(from, ty)?;
+        let doc = owner.doc;
+        let scope = doc.scope_at[owner.decl.name];
+        let decl = &doc.decls[*doc.scopes[scope].symbols.get(name)?];
+        Some(Symbol {
+            uri: owner.uri,
+            doc,
+            decl,
+        })
+    }
+
+    fn resolve<'a>(&'a self, uri: &'a str, doc: &'a Document, i: usize) -> Option<Symbol<'a>> {
+        let name = doc.text(i);
+        if let Some(&ty) = doc.connections.get(&i) {
+            return self.member(uri, doc.text(ty), name);
+        }
+        if doc.types.contains_key(&i) {
+            return self.global(uri, name);
+        }
+        if i >= 2 && doc.text(i - 1) == "." {
+            let prev = doc.local(doc.scope_at[i], doc.text(i - 2))?;
+            let ty = doc.decls[prev].target?;
+            return self.member(uri, doc.text(ty), name);
+        }
+        if i >= 3 && doc.text(i - 1) == ":" && doc.text(i - 2) == ":" {
+            return self.member(uri, doc.text(i - 3), name);
+        }
+        if let Some(idx) = doc.local(doc.scope_at[i], name) {
+            let decl = &doc.decls[idx];
+            if decl.name == i
+                && let Some(target) = decl.target
+            {
+                return self
+                    .global(uri, doc.text(target))
+                    .or(Some(Symbol { uri, doc, decl }));
+            }
+            return Some(Symbol { uri, doc, decl });
+        }
+        self.global(uri, name)
+    }
+
+    // A named port and the expression in its parentheses have different
+    // scopes, even when both tokens have the same spelling.
+    fn connected<'a>(&'a self, uri: &'a str, doc: &'a Document, i: usize) -> Option<Symbol<'a>> {
+        if let Some(decl) = doc.implicit_net(i) {
+            return Some(Symbol { uri, doc, decl });
+        }
+        let other = if doc.connections.contains_key(&i) && doc.text(i + 1) == "(" {
+            i + 2
+        } else if i >= 2 && doc.text(i - 1) == "(" && doc.connections.contains_key(&(i - 2)) {
+            i - 2
+        } else {
+            return None;
+        };
+        if !matches!(doc.text(i.max(other) + 1), ")" | "[") {
+            return None;
+        }
+        self.resolve(uri, doc, other)
+    }
+
+    fn references(&self, symbol: Symbol<'_>, only: Option<&str>, include_decl: bool) -> Value {
+        let mut refs = Vec::new();
+        for (uri, doc) in &self.docs {
+            if only.is_some_and(|target| target != uri) {
+                continue;
+            }
+            let Some(indices) = doc.uses.get(symbol.name()) else {
+                continue;
+            };
+            for &i in indices {
+                if !include_decl && uri == symbol.uri && i == symbol.decl.name {
+                    continue;
+                }
+                if self
+                    .resolve(uri, doc, i)
+                    .is_some_and(|r| std::ptr::eq(r.decl, symbol.decl))
+                    || (uri == symbol.uri
+                        && doc
+                            .implicit_net(i)
+                            .is_some_and(|net| std::ptr::eq(net, symbol.decl)))
+                {
+                    refs.push(if only.is_some() {
+                        json!({"range":doc.range(i)})
+                    } else {
+                        location(uri, doc, i)
+                    });
+                    if refs.len() >= 4096 {
+                        return Value::Array(refs);
+                    }
+                }
+            }
+        }
+        Value::Array(refs)
+    }
+
+    fn query(&self, method: &str, params: &Value) -> Value {
+        let Some(uri) = params["textDocument"]["uri"].as_str() else {
+            return Value::Null;
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return Value::Null;
+        };
+        if method == "textDocument/inlayHint" {
+            return self.port_hints(uri, doc, &params["range"]);
+        }
+        if method == "textDocument/semanticTokens/full" {
+            return doc.semantic_tokens();
+        }
+        if method == "textDocument/foldingRange" {
+            return doc.folds();
+        }
+        if method == "textDocument/documentLink" {
+            return Value::Array(doc.includes.iter().filter_map(|&i| {
+                let target=self.include(uri,doc.text(i))?;
+                Some(json!({"range":doc.range(i),"target":target,"tooltip":format!("Open {}",filename(target))}))
+            }).collect());
+        }
+        if method == "vtcode/sidebar" {
+            return match params["view"].as_str() {
+                Some("hierarchy") => self.hierarchy(uri, doc),
+                Some("checks") => self.checks(uri, doc),
+                Some("clocks") => self.clocks(uri, doc),
+                Some("trace" | "flow" | "graph") => Value::Null,
+                _ => self.outline(uri, doc),
+            };
+        }
+        let line = params["position"]["line"].as_u64().unwrap_or_default() as usize;
+        let col = params["position"]["character"].as_u64().unwrap_or_default() as usize;
+        if method == "textDocument/completion" {
+            return self.complete(uri, doc, line, col);
+        }
+        let token = doc.token_at(line, col);
+        let view = params["view"].as_str().unwrap_or_default();
+        if (matches!(
+            method,
+            "textDocument/hover"
+                | "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/documentHighlight"
+        ) || (method == "vtcode/inspect" && matches!(view, "flow" | "trace" | "design" | "")))
+            && let Some(i) = token
+            && let Some(value) = self.select_query(uri, doc, i, method, params)
+        {
+            return value;
+        }
+        if method == "vtcode/inspect" {
+            match params["view"].as_str() {
+                Some("graph") => return self.network(uri, doc, token, params),
+                Some("trace") => return self.trace(uri, doc, token),
+                Some("flow") => return self.flow(uri, doc, token),
+                Some("checks" | "hierarchy" | "clocks") => return Value::Null,
+                _ => {}
+            }
+        }
+        let Some(i) = token else {
+            return Value::Null;
+        };
+        if matches!(method, "textDocument/hover" | "vtcode/inspect")
+            && let Some(value) = literals::describe(doc.text(i), method)
+        {
+            return value;
+        }
+        if doc.includes.contains(&i)
+            && let Some(target) = self.include(uri, doc.text(i))
+        {
+            return match method {
+                "textDocument/definition" => file_location(target),
+                "textDocument/hover" => {
+                    json!({"contents":format!("Include · {}\n{target}",filename(target)),
+                        "vtcodeRows":[{"kind":"file","label":filename(target),"detail":"include"},
+                            {"kind":"reference","label":target}]})
+                }
+                _ => Value::Null,
+            };
+        }
+        let Some(symbol) = self.resolve(uri, doc, i) else {
+            return Value::Null;
+        };
+        match method {
+            "textDocument/definition" | "textDocument/declaration" => symbol.location(),
+            "textDocument/hover" => {
+                let mut hover = symbol.hover();
+                symbol.clock_hover(&mut hover);
+                if let Some(other) = self.connected(uri, doc, i) {
+                    let label = format!(
+                        "{}\nConnected to {}.{}",
+                        hover["contents"]["value"].as_str().unwrap_or_default(),
+                        other.owner().unwrap_or("local"),
+                        other.name()
+                    );
+                    hover["contents"]["value"] = Value::String(label);
+                    hover["vtcodeRows"].as_array_mut().unwrap().insert(2,json!({
+                        "kind":"connection","label":format!("{}.{}",other.owner().unwrap_or("local"),other.name()),"detail":other.decl.kind
+                    }));
+                }
+                hover
+            }
+            "vtcode/inspect" => self.inspect(symbol, uri, doc, i),
+            "textDocument/references" => self.references(
+                symbol,
+                None,
+                params["context"]["includeDeclaration"]
+                    .as_bool()
+                    .unwrap_or(true),
+            ),
+            "textDocument/documentHighlight" => self.references(symbol, Some(uri), true),
+            _ => Value::Null,
+        }
+    }
+}
+
+impl LanguageServer for Navigator {
+    fn update(&mut self, update: Update, text: &str) {
+        if let Some(doc) = self.docs.get_mut(&update.uri) {
+            if update.range.is_none() && doc.source == text {
+                return;
+            }
+            if let Some([a, b]) = update.range {
+                // A fixed-width decimal edit (bus bounds, constants) changes no
+                // token positions or bindings. Signatures read the live source.
+                let numeric = a < b
+                    && b - a == text.len()
+                    && text.bytes().all(|c| c.is_ascii_digit())
+                    && doc.source[a..b].bytes().all(|c| c.is_ascii_digit());
+                let inline = numeric && !self.dirty.contains(&update.uri) && {
+                    let idx = doc.tokens.partition_point(|t| t.end <= a);
+                    doc.tokens.get(idx).is_some_and(|t| {
+                        t.start <= a
+                            && t.end >= b
+                            && doc.source.as_bytes()[t.start].is_ascii_digit()
+                    })
+                };
+                update.apply(&mut doc.source, text);
+                self.revision += 1;
+                if !inline {
+                    self.dirty.insert(update.uri);
+                }
+                return;
+            }
+        }
+        self.dirty.remove(&update.uri);
+        self.parse(update.uri, text.to_owned());
+    }
+
+    fn request(&mut self, method: &str, params: &Value) -> Value {
+        match method {
+            "initialize" => {
+                return json!({"capabilities":{
+                    "textDocumentSync":2, "hoverProvider":true, "definitionProvider":true,
+                    "declarationProvider":true, "referencesProvider":true, "documentHighlightProvider":true,
+                    "documentLinkProvider":{}, "workspaceSymbolProvider":true,
+                    "foldingRangeProvider":true, "inlayHintProvider":true, "completionProvider":{"triggerCharacters":["."]},
+                    "semanticTokensProvider":{"legend":{"tokenTypes":features::TYPES,
+                        "tokenModifiers":["declaration","readonly"]},"full":true}
+                }});
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = params["textDocument"]["uri"].as_str() {
+                    self.dirty.remove(uri);
+                    self.routes.take();
+                    self.revision += 1;
+                    self.remove_globals(uri);
+                    self.docs.remove(uri);
+                }
+                return Value::Null;
+            }
+            "initialized" | "textDocument/didSave" => return Value::Null,
+            _ => {}
+        }
+        // Several edits may arrive before the first question. Parse once.
+        if !self.dirty.is_empty() {
+            for uri in std::mem::take(&mut self.dirty) {
+                let text = std::mem::take(&mut self.docs.get_mut(&uri).unwrap().source);
+                self.parse(uri, text);
+            }
+        }
+        if method == "workspace/symbol" {
+            return self.symbols(params["query"].as_str().unwrap_or_default());
+        }
+        self.query(method, params)
+    }
+}

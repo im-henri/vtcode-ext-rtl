@@ -1,0 +1,21 @@
+[package]
+name = "vtcode-verilog"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Verilog and SystemVerilog navigation for VTCode"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vtcode-extension-api = { path = "vendor/vtcode-extension-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
