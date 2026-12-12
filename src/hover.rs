@@ -105,7 +105,7 @@ impl Symbol<'_> {
         None
     }
 
-    fn header(self, width: Option<u64>) -> String {
+    pub(super) fn header(self, width: Option<u64>) -> String {
         let kind = match self.kind_name() {
             "inout" => "In/out".into(),
             "enum" => "Enum member".into(),

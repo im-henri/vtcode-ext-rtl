@@ -78,6 +78,31 @@ impl Symbol<'_> {
         Some(format!("{name}{overrides} u_{name} ({bindings});"))
     }
 
+    /// One source target for the declaration. Keep the signature available
+    /// via copy/hover, rather than repeating the same identifier on three rows.
+    pub(super) fn summary(self, d: &Document, at: Option<usize>) -> Vec<Row> {
+        let width = match at.and_then(|i| d.connections.get(&i)) {
+            Some(&ty) => self.port_width(d, ty),
+            None => trace::fixed_width(self.doc, self.decl),
+        };
+        let mut focus = row(
+            "focus",
+            self.name(),
+            self.header(width),
+            Some(self.location()),
+        );
+        self.actions(&mut focus);
+        vec![
+            row(
+                "context",
+                filename(self.uri),
+                format!("L{}", self.doc.line(self.decl.name) + 1),
+                None,
+            ),
+            focus,
+        ]
+    }
+
     pub(super) fn actions(self, row: &mut Row) {
         row.actions
             .push(copy("declaration", self.doc.signature(self.decl)));
@@ -194,33 +219,13 @@ impl Navigator {
         doc: &Document,
         at: usize,
     ) -> Value {
-        let line = symbol.doc.line(symbol.decl.name) + 1;
-        let signature = symbol.doc.signature(symbol.decl);
-        let bits = trace::fixed_width(symbol.doc, symbol.decl)
-            .map_or_else(String::new, |v| format!("{v}b"));
-        let mut rows = vec![
-            row("section", "At cursor", format!("L{line}"), None),
-            row(
-                symbol.decl.kind,
-                symbol.name(),
-                symbol.kind_name(),
-                Some(symbol.location()),
-            ),
-            row("code", signature, bits, Some(symbol.location())),
-            row(
-                "file",
-                filename(symbol.uri),
-                "source",
-                Some(symbol.location()),
-            ),
-        ];
-        symbol.actions(&mut rows[1]);
+        let mut rows = symbol.summary(doc, Some(at));
         if matches!(symbol.decl.kind, "module" | "interface") {
             let scope = symbol.doc.scope_at[symbol.decl.name];
             let mut buckets = [
-                ("input", "Inputs", 0, None),
-                ("output", "Outputs", 0, None),
-                ("inout", "Bidirectional", 0, None),
+                ("input", "First input", 0, None),
+                ("output", "First output", 0, None),
+                ("inout", "First inout", 0, None),
             ];
             let mut total = 0;
             for d in &symbol.doc.decls {
@@ -233,14 +238,12 @@ impl Navigator {
                 }
             }
             if total > 0 {
-                // A port distribution is more useful than repeating "module X".
-                rows.remove(2);
                 for (kind, title, count, first) in buckets {
                     if let Some(i) = first {
                         let mut item = row(
                             kind,
                             title,
-                            count.to_string(),
+                            format!("{count} total"),
                             Some(location(symbol.uri, symbol.doc, i)),
                         );
                         item.meter = Some(((count * 100 + total / 2) / total).max(1) as u8);
@@ -259,33 +262,6 @@ impl Navigator {
                 "connected",
                 Some(other.location()),
             ));
-        }
-        if let Some(uses) = doc.hits(symbol.name()) {
-            let hits = uses
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    i != at
-                        && self
-                            .resolve(uri, doc, i)
-                            .is_some_and(|s| std::ptr::eq(s.decl, symbol.decl))
-                })
-                .take(5)
-                .collect::<Vec<_>>();
-            if !hits.is_empty() {
-                let label = hits
-                    .iter()
-                    .take(4)
-                    .map(|&i| (doc.line(i) + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                rows.push(row(
-                    "reference",
-                    format!("Lines {label}{}", if hits.len() > 4 { " …" } else { "" }),
-                    "uses",
-                    Some(location(uri, doc, hits[0])),
-                ));
-            }
         }
         finish(rows)
     }
@@ -361,7 +337,8 @@ impl Navigator {
                 continue;
             }
             section(&mut rows, title, count);
-            rows.last_mut().unwrap().collapsed = count > 10;
+            rows.last_mut().unwrap().collapsed =
+                count > if kinds.contains(&"module") { 8 } else { 2 };
             for decl in group {
                 if rows.len() > 3500 {
                     return finish(rows);
@@ -419,30 +396,56 @@ impl Navigator {
                         "instance",
                         other.text(instance.name),
                         filename(file),
-                        Some(location(file, other, ty)),
+                        Some(location(file, other, instance.name)),
                     ));
                 }
             }
         }
+        for module in &modules {
+            let scope = doc.scope_at[module.name];
+            let count = doc
+                .decls
+                .iter()
+                .filter(|d| d.scope == scope && d.kind == "instance")
+                .count();
+            rows.push(row(
+                "focus",
+                doc.text(module.name),
+                if count == 1 {
+                    "1 child".into()
+                } else {
+                    format!("{count} children")
+                },
+                Some(location(uri, doc, module.name)),
+            ));
+        }
         if !parents.is_empty() {
-            parents.sort_by(|a, b| a.label.cmp(&b.label));
+            parents.sort_by(|a, b| (&a.label, &a.detail).cmp(&(&b.label, &b.detail)));
             section(&mut rows, "Instantiated by", parents.len());
+            rows.last_mut().unwrap().collapsed = parents.len() > 8;
             rows.extend(parents);
         }
+        let many = modules.len() > 1;
         for module in modules {
             let scope = doc.scope_at[module.name];
             let children = doc
                 .decls
                 .iter()
                 .filter(|d| d.scope == scope && d.kind == "instance");
-            section(&mut rows, doc.text(module.name), children.clone().count());
-            rows.push(row(
-                "module",
-                doc.text(module.name),
-                "root",
-                Some(location(uri, doc, module.name)),
-            ));
+            let count = children.clone().count();
+            if count == 0 {
+                continue;
+            }
+            let heading = if many {
+                format!("Children of {}", doc.text(module.name))
+            } else {
+                "Child instances".into()
+            };
+            section(&mut rows, &heading, count);
             for inst in children {
+                if rows.len() >= 3500 {
+                    return finish(rows);
+                }
                 let ty = doc.text(inst.target.unwrap());
                 let child = self.global(uri, ty);
                 let target = child.map(Symbol::location);
@@ -482,6 +485,12 @@ impl Navigator {
             .filter(|s| s.decl.kind == "module")
             .collect::<Vec<_>>();
         names.sort_by_key(|s| (s.name(), s.uri));
+        if names.is_empty() {
+            if rows.is_empty() {
+                rows.push(row("info", "Open a module or entity", "", None));
+            }
+            return finish(rows);
+        }
         section(
             &mut rows,
             if names.iter().any(|s| s.doc.vhdl.is_some()) {
@@ -491,7 +500,7 @@ impl Navigator {
             },
             names.len(),
         );
-        rows.last_mut().unwrap().collapsed = names.len() > 12;
+        rows.last_mut().unwrap().collapsed = names.len() > 6;
         for symbol in names {
             rows.push(row(
                 "module",

@@ -122,7 +122,7 @@ impl Navigator {
                 "instance",
                 doc.text(inst.name),
                 format!("L{}", doc.line(ty) + 1),
-                Some(location(uri, doc, ty)),
+                Some(location(uri, doc, inst.name)),
             ),
             row(
                 "module",
@@ -168,7 +168,12 @@ impl Navigator {
                 .and_then(|e| e.port_width(doc, ty))
                 .map(|w| format!("{w}b"))
                 .unwrap_or_default();
-            let mut item = row(kind, name, width, Some(target));
+            let detail = if width.is_empty() {
+                expr
+            } else {
+                format!("{width} · {expr}")
+            };
+            let mut item = row(kind, name, detail, Some(target));
             if let Some(s) = end {
                 item.actions
                     .push(views::jump("Go to port declaration", s.location()));
@@ -179,14 +184,13 @@ impl Navigator {
                     ));
                 }
             }
+            if let Some(signal) = doc.simple_net(port) {
+                item.actions.push(views::jump(
+                    "Go to local signal",
+                    location(uri, doc, signal.name),
+                ));
+            }
             dest.push(item);
-            let signal = doc.simple_net(port).map(|d| location(uri, doc, d.name));
-            dest.push(row(
-                "connection",
-                expr,
-                kind,
-                signal.or_else(|| end.map(Symbol::location)),
-            ));
             if entries.len() + params.len() >= 3400 {
                 break;
             }
@@ -203,7 +207,7 @@ impl Navigator {
             ("Named ports", entries),
         ] {
             if !items.is_empty() {
-                section(&mut rows, title, items.len() / 2);
+                section(&mut rows, title, items.len());
                 rows.extend(items);
             }
         }
@@ -287,24 +291,11 @@ impl Navigator {
         }
         let Some(s) = at.and_then(|i| self.resolve(uri, doc, i)) else {
             return finish(vec![
-                row("section", "Trace a signal", "", None),
-                row("signal", "Select a net or port", "", None),
-                row("reference", "See drivers and readers", "", None),
-                row("instance", "Select an instance", "", None),
-                row("reference", "Explore its connections", "", None),
+                row("info", "Place the cursor on a signal", "", None),
+                row("reference", "Or select an instance for its ports", "", None),
             ]);
         };
-        let mut rows = vec![
-            row(s.decl.kind, s.name(), s.decl.kind, Some(s.location())),
-            row("code", s.doc.signature(s.decl), "", Some(s.location())),
-            row(
-                "file",
-                filename(s.uri),
-                format!("L{}", s.doc.line(s.decl.name) + 1),
-                Some(s.location()),
-            ),
-        ];
-        s.actions(&mut rows[0]);
+        let mut rows = s.summary(doc, at);
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut links = Vec::new();
@@ -361,14 +352,20 @@ impl Navigator {
                 Some(location(s.uri, source, i)),
             ));
         }
-        s.clock_rows(&mut rows);
         group(&mut rows, "Drivers & writes", writes);
         group(&mut rows, "Readers", reads);
         group(&mut rows, "Other connections", links);
+        // The write sites are already above. Reveal their enclosing guards on demand.
+        let guards = rows.len();
+        s.clock_rows(&mut rows);
+        if let Some(heading) = rows.get_mut(guards) {
+            heading.label = "Clock & conditions".into();
+            heading.collapsed = true;
+        }
         if clipped {
             rows.push(row("info", "More references", "Shift+F12", None));
         }
-        if rows.len() == 3 {
+        if rows.len() == 2 {
             rows.push(row("info", "No local uses found", "", None));
         }
         finish(rows)
@@ -544,7 +541,7 @@ impl Navigator {
             + duplicates.len()
             + omitted.len();
         let mut rows = vec![
-            row("section", "Connection checks", count.to_string(), None),
+            row("context", "Port issues", count.to_string(), None),
             row("file", filename(uri), "", None),
             row("instance", "Instances", doc.types.len().to_string(), None),
             row("connection", "Named ports checked", ports.to_string(), None),
@@ -562,7 +559,12 @@ impl Navigator {
         group(&mut rows, "Width differences", widths);
         group(&mut rows, "Omitted inputs", omitted);
         group(&mut rows, "Open connections", open);
-        group(&mut rows, "Connected / named", coverage);
+        let start = rows.len();
+        group(&mut rows, "Port coverage", coverage);
+        let large = rows.len() > start + 6;
+        if let Some(heading) = rows.get_mut(start) {
+            heading.collapsed = count > 0 || large;
+        }
         finish(rows)
     }
 }

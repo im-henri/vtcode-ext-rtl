@@ -191,15 +191,12 @@ impl Navigator {
     pub(super) fn flow(&self, uri: &str, doc: &Document, at: Option<usize>) -> Value {
         let Some(s) = at.and_then(|i| self.resolve(uri, doc, i)) else {
             return finish(vec![
-                row("section", "Follow a value", "", None),
-                row("upstream", "Select a net or port", "", None),
-                row("downstream", "Follow each dependency", "", None),
-                row("reference", "Right-click for assignments", "", None),
+                row("info", "Select a signal or port in the editor", "", None),
+                row("reference", "Or select a module for its ports", "", None),
             ]);
         };
+        let mut rows = s.summary(doc, at);
         let s = self.implementation(s);
-        let mut rows = vec![row(s.decl.kind, s.name(), s.decl.kind, Some(s.location()))];
-        s.actions(&mut rows[0]);
         if !net(s.decl) {
             if matches!(s.decl.kind, "module" | "interface") {
                 let scope = s.doc.scope_at[s.decl.name];
@@ -228,17 +225,11 @@ impl Navigator {
                     group(&mut rows, title, ports);
                 }
             }
-            if rows.len() == 1 {
+            if rows.len() == 2 {
                 rows.push(row("info", "Select a signal or port", "", None));
             }
             return finish(rows);
         }
-        rows.push(row(
-            "code",
-            s.doc.signature(s.decl),
-            format!("L{}", s.doc.line(s.decl.name) + 1),
-            Some(s.location()),
-        ));
         let Some(idx) = s.doc.local(s.decl.scope, s.name()) else {
             return finish(rows);
         };
@@ -246,22 +237,30 @@ impl Navigator {
         let incoming = graph.incoming.get(&idx);
         let outgoing = graph.outgoing.get(&idx);
         let peers = self.boundaries(s);
-        group(&mut rows, "Sources", local_rows(s, incoming, "upstream"));
+        group(
+            &mut rows,
+            "Local drivers",
+            local_rows(s, incoming, "upstream"),
+        );
         // Put output drivers ahead of the many consumers on a high-fanout bus.
         let (drivers, rest): (Vec<_>, Vec<_>) = peers.into_iter().partition(|r| r.kind == "output");
         let (loads, other): (Vec<_>, Vec<_>) = rest.into_iter().partition(|r| r.kind == "input");
-        group(&mut rows, "Driven by", drivers);
+        group(&mut rows, "Driving ports", drivers);
         self.bit_map(s, &mut rows);
         group(&mut rows, "Other connections", other);
-        group(&mut rows, "Feeds", local_rows(s, outgoing, "downstream"));
-        group(&mut rows, "Drives ports", loads);
+        group(
+            &mut rows,
+            "Local loads",
+            local_rows(s, outgoing, "downstream"),
+        );
+        group(&mut rows, "Load ports", loads);
         if graph.truncated
             || [incoming, outgoing]
                 .into_iter()
                 .flatten()
                 .any(|v| v.len() > LIMIT)
         {
-            rows.push(row("info", "More uses in Trace", "", None));
+            rows.push(row("info", "See Uses for more references", "", None));
         }
         s.clock_rows(&mut rows);
         if rows.len() == 2 {

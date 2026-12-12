@@ -3,6 +3,30 @@
 Navigate VHDL, Verilog and SystemVerilog using a self-contained Wasm extension. VTCode
 API 3 runs the index in a background worker. No external HDL tool is required.
 
+## Choose a view
+
+Open **◈ RTL Navigator**. The first row chooses a task. The next row shows
+the tools for that task. Each group remembers the last tool you used.
+
+| Question | View |
+| --- | --- |
+| Where is this declared? | Browse → Outline |
+| Where is this module used? What does it instantiate? | Browse → Hierarchy |
+| Which lines read or write this net? How is this instance wired? | Signals → Uses |
+| Which signals directly drive or consume this value? | Signals → Drivers & loads |
+| How does a value travel through multiple instances? | Signals → Graph |
+| Which signals change on this edge? | Review → Clocks |
+| Are the ports connected correctly? | Review → Port checks |
+
+**↗ opens source.** Hover over a source row to preview its file and line.
+Click the name or press Enter to jump there. Use Alt+Left to return in the editor.
+**▸ expands** a section or branch in place. **Follow ›** moves through the
+graph without moving the editor. On narrow panels the button reads **›**.
+The footer describes the current target. Right-click for additional actions.
+
+These controls require a VTCode build with grouped views and sourceFirst support.
+Older API 3 builds show a flat list of tabs and use Enter to follow a graph link.
+
 ## Mixed-language navigation
 
 Open a folder containing both sides of the design. One worker indexes
@@ -13,23 +37,23 @@ binding, original declaration spelling, source file and language. Follow
 a branch in **Graph** to keep the current instance path, including when
 several instances share a definition.
 
-* **Design** groups entities, architectures, labelled processes, types,
+* **Outline** groups entities, architectures, labelled processes, types,
   generics, constants, enumeration values and signals. Inspect an entity or module and use
   the row menu to copy an instantiation in either language. A VHDL
   component instance of a Verilog module assumes a compatible component
   declaration in scope.
-* **Tree** shows both direct entity instantiations and component instances.
+* **Hierarchy** shows both direct entity instantiations and component instances.
   Jump through `entity work.child`, or follow a local package with
   `use work.pkg.all`. Ordinary VHDL identifiers are case insensitive.
   Verilog references remain case sensitive. VHDL callers can use a unique
   case-insensitive match for a Verilog name. F12 on an enumeration value
   such as `ST_IDLE` jumps to its type declaration. Workspace packages also
-  appear in **Design** under **Imported packages**.
-* **Trace**, **Flow** and **Graph** follow assignments, named ports and
+  appear in **Outline** under **Imported packages**.
+* **Uses**, **Drivers & loads** and **Graph** follow assignments, named ports and
   direct literal slices. For a VHDL vector `0 to 7` connected to a Verilog
   bus `[7:0]`, bit `(5)` connects to `[2]`. Dynamic ranges stay symbolic.
 * **Clocks** shows writes inside processes with `rising_edge(clk)` or
-  `falling_edge(clk)` and the surrounding conditions. **Checks** covers
+  `falling_edge(clk)` and the surrounding conditions. **Port checks** covers
   named port and generic maps, including `open`, repeated bindings, unknown
   names, omitted required inputs and known width mismatches. An open output
   is informational.
@@ -43,7 +67,7 @@ suffixes are `.v`, `.vh`, `.sv` and `.svh`, including uppercase forms.
 
 | Action | Result |
 | --- | --- |
-| Right-click in source | Choose **Open signal graph** on a net or port, or open Design, Trace, Flow, Clocks or Checks |
+| Right-click in source | Choose **Open signal graph** on a net or port, or choose a browse, signal or review action |
 | Right-click in the sidebar | Additional jump targets, copy actions, view shortcuts, pinning and folding |
 | Inlay hints | Direction and width, grouped by port name on lines with multiple bindings |
 | Code completion | Local declarations, workspace types and macros, available named ports and parameter overrides after a dot |
@@ -57,7 +81,7 @@ suffixes are `.v`, `.vh`, `.sv` and `.svh`, including uppercase forms.
 
 The two names in `.data_i(bus)` go to different places. Follow `data_i` to
 the input port in the child module, or follow `bus` to the parent signal.
-The **At cursor** section links to the other end of simple named connections.
+The outline summary links to the other end of simple named connections.
 
 ### Read a connection
 
@@ -92,10 +116,10 @@ writes in edge-triggered VHDL processes.
 | --- | --- |
 | Click a triangle, or press Right | Expand a branch in place. Press Right again to enter it. |
 | Left | Collapse the current branch or move to its parent |
-| Click the signal name, or press Enter | Center the graph on that signal without moving the editor |
-| Click a breadcrumb or the Back button | Revisit an earlier signal with its branches and selection restored |
+| Click **Follow ›** or press Shift+Enter | Center the graph on that signal without moving the editor |
+| Click **‹ Back** on a history row or the header | Revisit an earlier signal with its branches and selection restored |
 | Backspace with an empty filter, or Ctrl+Home | Return one step, or return to the root |
-| F12 or **Go to source** | Open the declaration and pin the graph. Use a row’s menu for the assignment, condition or wiring. |
+| Click a signal name, press Enter or F12 | Open the declaration and pin the graph. Use a row’s menu for the assignment, condition or wiring. |
 | Type, then Esc | Filter visible paths while retaining their ancestors, then clear the filter |
 | Right-click the focused signal | Copy the instance path or the navigation history with source locations |
 
@@ -114,13 +138,13 @@ at an unbound port in a module definition shows its matching parent
 instances. A return arrow marks a path back to a visited signal. Feedback
 paths stop expanding at the repeated vertex. It can still appear in another
 branch. Choosing **Show all** loads a larger group on demand. To follow the
-editor again after opening source, click **Pinned** or press Space.
+editor again after opening source, click **Unpin** or press Space.
 
 ### Follow a single bit
 
 Open `basecore_RV/TOP_basecore_RV.sv` and find `cps_actions[3]`. Hover the
 select to see its driver and the comments above that assignment, including
-`andi@stage2`. Right-click the name and choose **Explore signal flow** to see
+`andi@stage2`. Right-click the name and choose **Show drivers and loads** to see
 the signals used by the decoder expression and the matching readers. Right-click
 a write to copy its expression or return to its instance wiring.
 
@@ -131,8 +155,8 @@ a write to copy its expression or return to its instance wiring.
 
 The same controls work on literal ranges such as `data[7:4]`. If the driver is
 ambiguous, F12 returns to the declaration. Inspect the matching writes in
-**Flow** or **Trace** to choose a destination. To browse the whole 42-bit bus,
-select its declaration in **Flow**, expand **Bit assignments**, or type an
+**Drivers & loads** or **Uses** to choose a destination. To browse the whole 42-bit bus,
+select its declaration in **Drivers & loads**, expand **Bit assignments**, or type an
 instruction name to filter the folded list.
 
 ## Reading a design
@@ -145,20 +169,21 @@ empty filter to toggle it. Unpin after editing to refresh the locations.
 Each tab remembers its own search and folds. Ctrl+C copies the selected
 label. Shift+F10 opens the row menu. Left and Right navigate section headings.
 
-- **Design** groups includes, modules, instances, ports by direction, parameters,
+- **Outline** groups includes, modules, instances, ports by direction, parameters,
   functions and signals. A module at the cursor shows its port distribution.
   Select a direction to jump to the first corresponding declaration.
   Right-click the inspected module for **Copy instance template**. This makes
   editable named connections and parameter overrides using same-name placeholders.
-  Hover an integer literal or select it in Design for decimal, hexadecimal,
+  Hover an integer literal or select it in Outline for decimal, hexadecimal,
   binary, set-bit count and signed interpretation where applicable. Integral
   conversion supports up to 128 bits. X and Z remain symbolic.
-- **Trace** follows the cursor. On a signal, follow writes and readers to source
+- **Uses** follows the cursor. On a signal, follow writes and readers to source
   lines, including simple named port connections. On a child port, see the
   parent bindings. On an instance or module type, explore parameter overrides
-  and pairs of port and expression rows. Select the expression to jump to
-  the local declaration when the connection is a simple net.
-- **Flow** shows direct dependencies for simple assignments, including
+  and one row per port with the connected expression and known width.
+  Open the row to see the wiring. Right-click for the port declaration
+  or **Go to local signal** when connected to a simple net.
+- **Drivers & loads** shows direct dependencies for simple assignments, including
   nonblocking updates marked with `<=`. Follow another signal to continue.
   Right-click a dependency to jump to its assignment or copy its declaration.
   Follow a child port to cross a module boundary. Select a parent binding to
@@ -173,10 +198,10 @@ label. Shift+F10 opens the row menu. Left and Right navigate section headings.
   Trace a register to see its clocked writes and enclosing `if` conditions.
   The clock view uses source syntax, so conditions are shown as written and
   are not classified as resets or enables.
-- **Tree** walks parent instantiations and child definitions. Repeated generated
+- **Hierarchy** walks parent instantiations and child definitions. Repeated generated
   instances show the end of their hash. The workspace section prefers nearby
   definitions when several cores contain the same module.
-- **Checks** reviews the current file for unresolved modules, named ports and
+- **Port checks** reviews the current file for unresolved modules, named ports and
   includes, duplicate bindings, explicitly open connections, omitted inputs
   and width differences on simple nets and literal slices. It also flags
   out-of-range and reversed selects on fixed-width packed signals. Right-click
@@ -194,10 +219,10 @@ distinct direction and status icons.
 On the CPS examples, open `basecore_RV/TOP_basecore_RV.sv` and find
 `Decoder inst_Decoder`. Follow `.core_instr_i` to the port in
 `basecore_RV/control/Decoder.sv`. The top files for the other cores use the
-same module name but resolve to their own control directories. Try **Trace** on
+same module name but resolve to their own control directories. Try **Uses** on
 `cps_actions` to see the `Decoder.cps_actions_o` driver and the ALU readers.
 Right-click the parent signal inside `.cps_actions_o(cps_actions)`, select
-**Explore signal flow**, then right-click `fu_alu1_arg1` under **Feeds** and
+**Show drivers and loads**, then right-click `fu_alu1_arg1` under **Local loads** and
 jump to its assignment. Use **Alt+Left** to return.
 
 ## Build and install locally
@@ -240,6 +265,7 @@ that has the sample designs in `scratch`:
 $env:VTCODE_RTL_DIR = (Resolve-Path ..\vtcode_extensions\vtcode-ext-rtl).Path
 cargo test --bin vtcode rtl_cps_wasm -- --ignored --nocapture
 cargo test --bin vtcode rtl_mixed_wasm -- --ignored --nocapture
+cargo test --bin vtcode rtl_sidebar_wasm_memory -- --ignored --nocapture
 ```
 
 The two optional mixed RTL tests expect the following folders beneath
@@ -274,7 +300,7 @@ VTCode supplies matching local workspace files and UTF-8 deltas for live edits.
 Hidden and common build directories are skipped. The host limits scanning to
 8,192 files, 32 MiB total and 8 MiB per file. The outline shows up to 3,500
 rows, search up to 256 symbols, and references up to 4,096 matches.
-Trace limits previews to 96 per group. Flow displays up to 80 local links
+Uses limits previews to 96 per group. Drivers & loads displays up to 80 local links
 per direction and shares an index of up to 60,000 assignment edges per file
 with Graph. It reports
 direct data references. The clocked write list shows up to 24 writes and
@@ -296,7 +322,7 @@ Up to 12 branches can stay open, with six indentation levels per focus.
 Center a node to explore further. The host retains up to 64 navigation
 steps, and the graph tracks up to 16 nested instances.
 
-Bit tracing in Flow and Trace handles one packed dimension with nonnegative
+Bit tracing in Drivers & loads and Uses handles one packed dimension with nonnegative
 decimal bounds and constant decimal selects. It follows one named output connection of the
 same width, accounting for ascending ranges and slices with nonzero offsets.
 Dynamic indices, arrays, concatenated bindings and parameterized widths need

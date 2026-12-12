@@ -306,7 +306,7 @@ impl Navigator {
             .flat_map(|b| b.writes.iter().map(|w| w.decl))
             .collect();
         let mut rows = vec![
-            row("section", "Clocked logic", filename(uri), None),
+            row("context", filename(uri), "Clocked logic", None),
             row("clock", "Edge controls", blocks.len().to_string(), None),
             row(
                 "register",

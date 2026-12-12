@@ -874,12 +874,8 @@ impl Navigator {
         let w = self.routes.get_or_init(|| Workspace::new(self));
         let Some(node) = at.and_then(|i| self.network_start(w, uri, d, i)) else {
             return finish(vec![
-                row("section", "Signal graph", "", None),
-                row("focus", "Select a net or a port", "", None),
-                row("upstream", "Follow a driver", "Enter", None),
-                row("downstream", "Explore a load", "Enter", None),
-                row("file", "Preview source", "F12", None),
-                row("history", "Retrace your path", "⌫", None),
+                row("info", "Select a signal in the editor", "", None),
+                row("reference", "Follow a path across modules", "", None),
             ]);
         };
         let mut browser = Browser {

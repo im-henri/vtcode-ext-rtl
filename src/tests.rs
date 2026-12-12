@@ -163,6 +163,39 @@ fn incomplete_buffers_do_not_break_indexing() {
 }
 
 #[test]
+fn sidebar_summary_has_one_declaration_link_and_keeps_each_use_separate() {
+    let mut n = fixture();
+    let rows = at(&mut n, TOP, "data, sum", "vtcode/inspect");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["label"], "top.sv");
+    assert_eq!(rows[0]["detail"], "L3");
+    assert!(rows[0].get("location").is_none());
+    assert_eq!(rows[1]["kind"], "focus");
+    assert_eq!(rows[1]["label"], "data");
+    assert_eq!(rows[1]["detail"], "Signal · 32 bits");
+    assert_eq!(rows[1]["location"]["uri"], TOP);
+    assert!(
+        rows[1]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"] == "declaration")
+    );
+    let uses = trace_at(&n, TOP, "data, sum");
+    for (kind, line) in [("write", 4), ("read", 3)] {
+        assert!(
+            uses.iter()
+                .any(|r| r["kind"] == kind && r["location"]["range"]["start"]["line"] == line)
+        );
+    }
+    for rows in [trace_at(&n, TOP, "in_data"), flow_at(&n, TOP, "in_data")] {
+        assert_eq!(rows[1]["detail"], "Input · 32 bits");
+        assert_eq!(rows[1]["location"]["uri"], CHILD);
+    }
+}
+
+#[test]
 fn outline_and_hierarchy_are_actionable() {
     let mut n = fixture();
     for (view, name, uri) in [("design", "u_alu", TOP), ("hierarchy", "alu", CHILD)] {
@@ -488,11 +521,18 @@ fn trace_follows_directions_and_cross_file_connections() {
             .iter()
             .any(|r| r["kind"] == "output" && r["label"] == "out_data")
     );
+    let output = ports.iter().find(|r| r["label"] == "out_data").unwrap();
+    assert_eq!(output["detail"], "32b · sum");
+    assert_eq!(output["location"]["range"]["start"]["line"], 3);
     assert!(
-        ports
+        output["actions"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|r| r["label"] == "sum" && r["location"]["range"]["start"]["line"] == 2)
+            .any(|a| a["title"] == "Go to local signal"
+                && a["action"]["location"]["range"]["start"]["line"] == 2)
     );
+    assert!(!ports.iter().any(|r| r["label"] == "sum"));
 }
 
 #[test]

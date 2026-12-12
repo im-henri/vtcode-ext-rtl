@@ -1,7 +1,7 @@
 {
   "id": "vtcode.rtl",
   "name": "RTL Navigator",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
   "main": "rtl.wasm",
@@ -11,20 +11,21 @@
     "workspaceFiles": true
   },
   "editorContextMenu": [
-    { "title": "Trace signal or instance", "when": "word", "action": { "view": "trace" } },
+    { "title": "Show signal uses or instance ports", "when": "word", "action": { "view": "trace" } },
+    { "title": "Show drivers and loads", "when": "word", "action": { "view": "flow" } },
     { "title": "Open signal graph", "when": "word", "action": { "view": "graph" } },
-    { "title": "Explore signal flow", "when": "word", "action": { "view": "flow" } },
-    { "title": "Inspect design", "action": { "view": "design" } },
-    { "title": "Explore clocked logic", "action": { "view": "clocks" } },
-    { "title": "Check connections", "action": { "view": "checks" } }
+    { "title": "Browse file outline", "action": { "view": "design" } },
+    { "title": "Browse module hierarchy", "action": { "view": "hierarchy" } },
+    { "title": "Review clocked logic", "action": { "view": "clocks" } },
+    { "title": "Check port connections", "action": { "view": "checks" } }
   ],
   "sidebarViews": [
-    { "id": "design", "title": "RTL · Design" },
-    { "id": "trace", "title": "RTL · Trace" },
-    { "id": "flow", "title": "RTL · Flow" },
-    { "id": "graph", "title": "RTL · Graph" },
-    { "id": "clocks", "title": "RTL · Clocks", "inspect": false },
-    { "id": "hierarchy", "title": "RTL · Tree", "inspect": false },
-    { "id": "checks", "title": "RTL · Checks", "inspect": false }
+    { "id": "design", "group": "Browse", "title": "RTL · Outline", "description": "Symbols in this file" },
+    { "id": "hierarchy", "group": "Browse", "title": "RTL · Hierarchy", "description": "Parents and children", "inspect": false },
+    { "id": "trace", "group": "Signals", "title": "RTL · Uses", "description": "Reads, writes and wiring" },
+    { "id": "flow", "group": "Signals", "title": "RTL · Drivers & loads", "description": "Direct dependencies" },
+    { "id": "graph", "group": "Signals", "title": "RTL · Graph", "description": "Trace across modules", "sourceFirst": true },
+    { "id": "clocks", "group": "Review", "title": "RTL · Clocks", "description": "Edges and registers", "inspect": false },
+    { "id": "checks", "group": "Review", "title": "RTL · Port checks", "description": "Widths and missing ports", "inspect": false }
   ]
 }
