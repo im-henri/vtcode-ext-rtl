@@ -252,7 +252,9 @@ impl Document {
         items
     }
 
-    pub(super) fn notes(&self, i: usize) -> Vec<String> {
+    // Keep the first source line of each logical comment, even when a long
+    // generated list continues over several physical lines.
+    pub(super) fn notes(&self, i: usize) -> Vec<(usize, String)> {
         let start = self.line(i);
         let mut lines = Vec::new();
         for l in (start.saturating_sub(12)..start).rev() {
@@ -263,10 +265,10 @@ impl Document {
             else {
                 break;
             };
-            lines.push(comment);
+            lines.push((l, comment));
         }
-        let mut notes = Vec::<String>::new();
-        for line in lines.into_iter().rev() {
+        let mut notes = Vec::<(usize, String)>::new();
+        for (number, line) in lines.into_iter().rev() {
             let continuation = line.starts_with("  ") || line.starts_with('\t');
             let text = line
                 .chars()
@@ -275,17 +277,30 @@ impl Document {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            if continuation && let Some(prev) = notes.last_mut() {
+            if continuation && let Some((_, prev)) = notes.last_mut() {
                 let room = 180usize.saturating_sub(prev.chars().count() + 1);
                 if room > 0 {
                     prev.push(' ');
                     prev.extend(text.chars().take(room));
                 }
             } else if notes.len() < 4 {
-                notes.push(text);
+                notes.push((number, text));
             }
         }
         notes
+    }
+
+    pub(super) fn note_location(&self, uri: &str, line: usize) -> Value {
+        let src = &self.source[self.lines[line]..self.lines[line + 1]];
+        // Both "--" and "//" occupy two bytes.
+        let text = src.trim_start()[2..].trim_start();
+        let start = self.lines[line + 1] - text.len();
+        let heading = text.split_once(':').map_or_else(
+            || text.split_whitespace().next().unwrap_or_default(),
+            |(name, _)| name,
+        );
+        let end = start + heading.chars().take(40).map(char::len_utf8).sum::<usize>();
+        json!({"uri":uri,"range":{"start":self.position(start),"end":self.position(end)}})
     }
 
     fn rhs_end(&self, start: usize) -> usize {
@@ -522,14 +537,17 @@ impl<'a> Lens<'a> {
                         doc.line(hit.lhs) + 1
                     ),
                 ));
-                for note in doc.notes(hit.lhs) {
+                for (_, note) in doc.notes(hit.lhs) {
                     extra.push(("reference", note));
                 }
                 extra.push(("code", hit.expression()));
             } else if !self.drivers.is_empty() || self.uncertain {
                 extra.push((
                     "info",
-                    format!("{} matching writes · see Flow", self.drivers.len()),
+                    format!(
+                        "{} matching writes · see Drivers & loads",
+                        self.drivers.len()
+                    ),
                 ));
             }
         }
@@ -609,9 +627,9 @@ impl<'a> Lens<'a> {
     fn rows(&self, n: &Navigator, view: &str) -> Value {
         let s = self.signal;
         let mut title = row(
-            "signal",
+            "focus",
             self.name(),
-            format!("{} / {}b", self.part.len(), self.whole.len()),
+            format!("{} of {} bits", self.part.len(), self.whole.len()),
             Some(s.location()),
         );
         title.actions.push(copy("select", self.name()));
@@ -630,24 +648,36 @@ impl<'a> Lens<'a> {
             return finish(rows);
         }
         let mut sources = Vec::new();
+        let mut notes = Vec::new();
         let mut writes = Vec::new();
         let mut seen = HashSet::new();
         for &hit in self.drivers.iter().take(64) {
             let d = hit.signal.doc;
-            writes.push(hit.focused(s));
+            let mut driver = hit.focused(s);
+            if self.drivers.len() == 1 && driver.label == rows[0].label {
+                driver.label = format!("Driver · {}", filename(hit.signal.uri));
+            }
+            writes.push(driver);
             if self.drivers.len() == 1 {
-                writes.push(row(
-                    "file",
-                    filename(hit.signal.uri),
-                    format!("L{}", d.line(hit.lhs) + 1),
-                    Some(hit.loc()),
-                ));
-                for note in d.notes(hit.lhs) {
-                    let mut r = row("reference", &note, "", Some(hit.loc()));
+                for (line, note) in d.notes(hit.lhs) {
+                    let mut r = row(
+                        "reference",
+                        &note,
+                        "",
+                        Some(d.note_location(hit.signal.uri, line)),
+                    );
                     r.actions.push(copy("comment", note));
-                    writes.push(r);
+                    notes.push(r);
                 }
-                writes.push(row("code", hit.expression(), "", Some(hit.loc())));
+                let expression = hit.expression();
+                if !expression.is_empty() {
+                    writes.push(row(
+                        "code",
+                        expression,
+                        "",
+                        Some(location(hit.signal.uri, d, hit.rhs)),
+                    ));
+                }
             }
             if view == "flow" {
                 for j in hit.rhs..d.rhs_end(hit.rhs) {
@@ -688,6 +718,12 @@ impl<'a> Lens<'a> {
             rows.push(row("info", "Partial driver list", "", None));
         } else if self.drivers.is_empty() {
             rows.push(row("info", "No matching write found", "", None));
+        }
+        if !notes.is_empty() {
+            let mut section = row("section", "Driver notes", notes.len().to_string(), None);
+            section.collapsed = notes.len() > 1;
+            rows.push(section);
+            rows.extend(notes);
         }
         group(&mut rows, "Driver inputs", sources);
         if view == "flow" || view == "trace" {
@@ -736,6 +772,13 @@ impl<'a> Lens<'a> {
 }
 
 impl Navigator {
+    pub(super) fn bit_rows(&self, s: Symbol<'_>, part: Span, view: &str) -> Option<Value> {
+        let whole = s.doc.packed(s.decl)?;
+        let mut lens = Lens::new(s, whole, part);
+        lens.scan(self, s, whole, whole, None);
+        Some(lens.rows(self, view))
+    }
+
     pub(super) fn select_query(
         &self,
         uri: &str,
@@ -812,10 +855,10 @@ impl Navigator {
             // focused view also shows the other lines and wiring actions.
             let caption = notes
                 .iter()
-                .filter_map(|line| line.split_once(": "))
+                .filter_map(|(_, line)| line.split_once(": "))
                 .find(|(key, _)| !key.ends_with(|c: char| c.is_ascii_digit()))
                 .map(|(_, value)| value)
-                .or_else(|| notes.last().map(String::as_str))
+                .or_else(|| notes.last().map(|(_, text)| text.as_str()))
                 .map(str::to_owned)
                 .unwrap_or_else(|| hit.expression());
             rows.push(hit.entry(

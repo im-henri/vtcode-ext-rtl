@@ -784,9 +784,9 @@ impl<'a> Browser<'a> {
             rows.push(site);
             if at.bits.is_some() {
                 let notes = s.doc.notes(lhs);
-                if let Some(note) = notes
+                if let Some((number, note)) = notes
                     .iter()
-                    .find(|line| {
+                    .find(|(_, line)| {
                         line.split_once(": ")
                             .is_some_and(|(key, _)| !key.ends_with(|c: char| c.is_ascii_digit()))
                     })
@@ -796,7 +796,7 @@ impl<'a> Browser<'a> {
                         "reference",
                         note,
                         "",
-                        Some(location(s.uri, s.doc, lhs)),
+                        Some(s.doc.note_location(s.uri, *number)),
                     ));
                 }
             }
@@ -917,6 +917,38 @@ impl Navigator {
                 return stale();
             }
             browser.trail.push(step);
+        }
+        if let Some(view @ ("flow" | "trace")) = params["view"].as_str() {
+            let node = &browser.trail.last().unwrap().node;
+            let Some(s) = node.symbol(self, w) else {
+                return stale();
+            };
+            if let Some(part) = node.bits {
+                return self.bit_rows(s, part, view).unwrap_or_else(stale);
+            }
+            // A port reached through u_left must not list u_right's wiring.
+            let parent = match node.path.last() {
+                Some(&Frame(file, ty)) => {
+                    let Some((uri, doc)) = w.file(self, file) else {
+                        return stale();
+                    };
+                    if !doc.types.contains_key(&ty) {
+                        return stale();
+                    }
+                    Some((uri, ty))
+                }
+                None => None,
+            };
+            let s = s
+                .doc
+                .inherited(s.decl)
+                .and_then(|p| self.interface(p))
+                .unwrap_or(s);
+            return if view == "flow" {
+                self.flow_symbol(s, s.doc, None, parent)
+            } else {
+                self.trace_symbol(s, s.doc, None, parent)
+            };
         }
         browser.render().unwrap_or_else(stale)
     }

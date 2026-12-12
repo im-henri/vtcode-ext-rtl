@@ -373,6 +373,14 @@ impl Navigator {
         }
         let token = doc.token_at(line, col);
         let view = params["view"].as_str().unwrap_or_default();
+        // An explicit graph step takes precedence over a select under the
+        // original editor cursor, including when inspecting an individual bit.
+        if method == "vtcode/inspect"
+            && matches!(view, "trace" | "flow")
+            && params["trail"].as_array().is_some_and(|p| !p.is_empty())
+        {
+            return self.network(uri, doc, token, params);
+        }
         if (matches!(
             method,
             "textDocument/hover"
@@ -508,6 +516,15 @@ impl LanguageServer for Navigator {
         if method == "workspace/symbol" {
             return self.symbols(params["query"].as_str().unwrap_or_default());
         }
-        self.query(method, params)
+        let mut result = self.query(method, params);
+        if matches!(method, "vtcode/inspect" | "vtcode/sidebar")
+            && let Some(rows) = result.as_array_mut()
+        {
+            self.source_lines(
+                rows,
+                params["textDocument"]["uri"].as_str().unwrap_or_default(),
+            );
+        }
+        result
     }
 }

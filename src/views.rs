@@ -154,6 +154,39 @@ pub(super) fn finish(mut rows: Vec<Row>) -> Value {
 }
 
 impl Navigator {
+    // Current-buffer previews are rendered directly from VTCode's rope.
+    // Include a few other source lines, retaining indentation for UTF-16 ranges.
+    pub(super) fn source_lines(&self, rows: &mut [Value], current: &str) {
+        let mut budget = 16 * 1024;
+        for row in rows.iter_mut().take(128) {
+            let location = &row["location"];
+            let Some(uri) = location["uri"].as_str().filter(|uri| *uri != current) else {
+                continue;
+            };
+            let Some(d) = self.docs.get(uri) else {
+                continue;
+            };
+            let Some(line) = location["range"]["start"]["line"]
+                .as_u64()
+                .map(|n| n as usize)
+            else {
+                continue;
+            };
+            let Some(&start) = d.lines.get(line) else {
+                continue;
+            };
+            let end = d.lines.get(line + 1).copied().unwrap_or(d.source.len());
+            if end - start > 1024 || end - start > budget {
+                continue;
+            }
+            let text = d.source[start..end].trim_end_matches(['\r', '\n']);
+            if !text.is_empty() {
+                budget -= text.len();
+                row["sourceLine"] = Value::String(text.to_owned());
+            }
+        }
+    }
+
     pub(super) fn symbols(&self, query: &str) -> Value {
         // Rank exact matches ahead of prefixes, then substrings. Avoid
         // allocating or converting locations until the result set is bounded.
@@ -263,7 +296,15 @@ impl Navigator {
                 Some(other.location()),
             ));
         }
-        finish(rows)
+        let mut result = finish(rows);
+        if matches!(symbol.decl.kind, "signal" | "input" | "output" | "inout")
+            && let Some(items) = result.as_array_mut()
+        {
+            items.push(
+                json!({"label":self.use_summary(symbol), "kind":"reference", "openView":"trace"}),
+            );
+        }
+        result
     }
 
     pub(super) fn outline(&self, uri: &str, doc: &Document) -> Value {

@@ -143,7 +143,7 @@ fn local_rows(s: Symbol<'_>, edges: Option<&Vec<Edge>>, kind: &str) -> Vec<Row> 
 }
 
 impl Navigator {
-    fn boundaries(&self, s: Symbol<'_>) -> Vec<Row> {
+    fn boundaries(&self, s: Symbol<'_>, parent: Option<(&str, usize)>) -> Vec<Row> {
         let mut links = Vec::new();
         for &i in s.doc.hits(s.name()).into_iter().flatten() {
             let (port, ty) = if s
@@ -183,7 +183,7 @@ impl Navigator {
             }
         }
         if matches!(s.decl.kind, "input" | "output" | "inout" | "parameter") {
-            links.extend(self.parents(s));
+            links.extend(self.parents(s, parent));
         }
         links
     }
@@ -195,6 +195,15 @@ impl Navigator {
                 row("reference", "Or select a module for its ports", "", None),
             ]);
         };
+        self.flow_symbol(s, doc, at, None)
+    }
+    pub(super) fn flow_symbol(
+        &self,
+        s: Symbol<'_>,
+        doc: &Document,
+        at: Option<usize>,
+        parent: Option<(&str, usize)>,
+    ) -> Value {
         let mut rows = s.summary(doc, at);
         let s = self.implementation(s);
         if !net(s.decl) {
@@ -236,7 +245,7 @@ impl Navigator {
         let graph = s.doc.flow.get_or_init(|| Graph::build(s.doc));
         let incoming = graph.incoming.get(&idx);
         let outgoing = graph.outgoing.get(&idx);
-        let peers = self.boundaries(s);
+        let peers = self.boundaries(s, parent);
         group(
             &mut rows,
             "Local drivers",

@@ -217,18 +217,22 @@ impl Navigator {
         finish(rows)
     }
 
-    pub(super) fn parents(&self, symbol: Symbol<'_>) -> Vec<Row> {
+    pub(super) fn parents(&self, symbol: Symbol<'_>, parent: Option<(&str, usize)>) -> Vec<Row> {
         let mut result = Vec::new();
         let symbol = self.implementation(symbol);
         let Some(owner) = symbol.owner() else {
             return result;
         };
         for (uri, doc) in &self.docs {
+            if parent.is_some_and(|(file, _)| file != uri) {
+                continue;
+            }
             for i in doc.candidates(symbol) {
                 let Some(&ty) = doc.connections.get(&i) else {
                     continue;
                 };
-                if !doc.text(ty).eq_ignore_ascii_case(owner)
+                if parent.is_some_and(|(_, instance)| instance != ty)
+                    || !doc.text(ty).eq_ignore_ascii_case(owner)
                     || !self
                         .member(uri, doc.text(ty), doc.text(i))
                         .is_some_and(|s| std::ptr::eq(self.implementation(s).decl, symbol.decl))
@@ -295,38 +299,105 @@ impl Navigator {
                 row("reference", "Or select an instance for its ports", "", None),
             ]);
         };
+        self.trace_symbol(s, doc, at, None)
+    }
+
+    // Outline and Uses must agree, including implicit ports, shadowed names
+    // and repeated reads in the same expression. Build no excerpts for counts.
+    fn local_uses<'a>(
+        &'a self,
+        s: Symbol<'a>,
+    ) -> impl Iterator<Item = (usize, &'static str, Option<Symbol<'a>>)> {
+        let source = s.doc;
+        let mut last_read = None;
+        source
+            .hits(s.name())
+            .into_iter()
+            .flatten()
+            .filter_map(move |&i| {
+                if i == s.decl.name && source.inherited(s.decl).is_none() && !source.assignment(i) {
+                    return None;
+                }
+                let resolved = self.resolve(s.uri, source, i);
+                let peer = if source
+                    .implicit_net(i)
+                    .is_some_and(|net| std::ptr::eq(net, s.decl))
+                {
+                    resolved
+                } else if resolved
+                    .is_some_and(|r| std::ptr::eq(self.implementation(r).decl, s.decl))
+                {
+                    self.connected(s.uri, source, i)
+                } else {
+                    return None;
+                };
+                let kind = match peer.map(|p| p.decl.kind) {
+                    Some("output") => "write",
+                    Some("input") => "read",
+                    Some(_) => "connection",
+                    None if source.assignment(i) => "write",
+                    None => "read",
+                };
+                if kind == "read" {
+                    let line = source.line(i);
+                    if peer.is_none() && last_read == Some(line) {
+                        return None;
+                    }
+                    last_read = Some(line);
+                }
+                Some((i, kind, peer))
+            })
+    }
+
+    pub(super) fn use_summary(&self, symbol: Symbol<'_>) -> String {
+        let s = self.implementation(symbol);
+        // Keep moving the cursor cheap even for global clocks and resets.
+        if s.doc.hits(s.name()).is_some_and(|hits| hits.len() > 128) {
+            return "Find reads and writes".into();
+        }
+        let mut counts = [0usize; 3];
+        for (_, kind, _) in self.local_uses(s) {
+            counts[match kind {
+                "write" => 0,
+                "read" => 1,
+                _ => 2,
+            }] += 1;
+        }
+        let items: Vec<_> = counts
+            .into_iter()
+            .zip(["write", "read", "binding"])
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, kind)| format!("{n} {kind}{}", if n == 1 { "" } else { "s" }))
+            .collect();
+        if items.is_empty() {
+            "No local uses".into()
+        } else {
+            items.join(" · ")
+        }
+    }
+
+    pub(super) fn trace_symbol(
+        &self,
+        s: Symbol<'_>,
+        doc: &Document,
+        at: Option<usize>,
+        parent: Option<(&str, usize)>,
+    ) -> Value {
         let mut rows = s.summary(doc, at);
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut links = Vec::new();
         let mut clipped = false;
-        let mut last_read = None;
         if matches!(s.decl.kind, "input" | "output" | "inout" | "parameter") {
-            group(&mut rows, "Parent connections", self.parents(s));
+            group(&mut rows, "Parent connections", self.parents(s, parent));
         }
         let s = self.implementation(s);
         let source = s.doc;
-        for &i in source.hits(s.name()).into_iter().flatten() {
-            if i == s.decl.name && source.inherited(s.decl).is_none() && !source.assignment(i) {
-                continue;
-            }
-            let resolved = self.resolve(s.uri, source, i);
-            let peer = if source
-                .implicit_net(i)
-                .is_some_and(|net| std::ptr::eq(net, s.decl))
-            {
-                resolved
-            } else if resolved.is_some_and(|r| std::ptr::eq(self.implementation(r).decl, s.decl)) {
-                self.connected(s.uri, source, i)
-            } else {
-                continue;
-            };
-            let (kind, target) = match peer.map(|p| p.decl.kind) {
-                Some("output") => ("write", &mut writes),
-                Some("input") => ("read", &mut reads),
-                Some(_) => ("connection", &mut links),
-                None if source.assignment(i) => ("write", &mut writes),
-                None => ("read", &mut reads),
+        for (i, kind, peer) in self.local_uses(s) {
+            let target = match kind {
+                "write" => &mut writes,
+                "read" => &mut reads,
+                _ => &mut links,
             };
             // Cap each group independently so a driver after many reads is
             // still visible. Construct locations and previews only on demand.
@@ -335,12 +406,6 @@ impl Navigator {
                 continue;
             }
             let line = source.line(i);
-            if peer.is_none() && kind == "read" && last_read == Some(line) {
-                continue;
-            }
-            if kind == "read" {
-                last_read = Some(line);
-            }
             let label = peer.map_or_else(
                 || source.snippet(i),
                 |p| format!("{}.{}", p.owner().unwrap_or("local"), p.name()),

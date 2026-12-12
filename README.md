@@ -18,14 +18,26 @@ the tools for that task. Each group remembers the last tool you used.
 | Which signals change on this edge? | Review → Clocks |
 | Are the ports connected correctly? | Review → Port checks |
 
-**↗ opens source.** Hover over a source row to preview its file and line.
+**↗ opens source.** Hover over a source row or select it with the arrow
+keys to preview the file, line and highlighted code in the footer. The preview
+uses unsaved edits from open buffers. For unopened files it uses short excerpts
+from the index when available, falling back to the row text. Small panels
+automatically shorten or hide the excerpt.
 Click the name or press Enter to jump there. Use Alt+Left to return in the editor.
 **▸ expands** a section or branch in place. **Follow ›** moves through the
 graph without moving the editor. On narrow panels the button reads **›**.
 The footer describes the current target. Right-click for additional actions.
 
-These controls require a VTCode build with grouped views and sourceFirst support.
-Older API 3 builds show a flat list of tabs and use Enter to follow a graph link.
+**Try it in Outline.** Put the cursor on `P0Offset` in `Module_DataMemory.sv`.
+Click **2 writes · 1 read** to see all three source lines in **Uses**. Select
+a write to preview its assignment. The editor stays in place until you open
+a source row. These counts cover local uses, including direct connections.
+For frequently used signals the shortcut says **Find reads and writes** to
+avoid counting hundreds of references on every cursor move.
+
+Use a VTCode build with grouped views, source previews and shared navigation
+for all controls in 0.8. Older API 3 builds may show a flat tab list, display
+the counts as text, or reset the signal when changing tabs.
 
 ## Mixed-language navigation
 
@@ -129,7 +141,9 @@ then `data`. The two sides of the register lead to different places.
 - Expand `M0_A_w_i` for the incoming data path through `M0_A_w`.
 - Expand `wap_update_0` for the update condition. Follow `cps_actions[94]`,
   then `cps_actions_o[94]` in the decoder. Inspect its inputs or jump to its
-  assignment.
+  assignment. Switch to **Uses** or **Drivers & loads** to see the same
+  decoder bit. Return to **Graph** to continue at the same node with the
+  expanded branches and selection intact.
 - Under **Loads**, expand `M0_agen_fu_arg0` and `i_arg0` to see the address
   unit's `o_result`. Both sides can remain open at once.
 
@@ -145,8 +159,11 @@ editor again after opening source, click **Unpin** or press Space.
 Open `basecore_RV/TOP_basecore_RV.sv` and find `cps_actions[3]`. Hover the
 select to see its driver and the comments above that assignment, including
 `andi@stage2`. Right-click the name and choose **Show drivers and loads** to see
-the signals used by the decoder expression and the matching readers. Right-click
-a write to copy its expression or return to its instance wiring.
+the signals used by the decoder expression and the matching readers. Open
+the write to reach the assignment or its expression to reach the right-hand
+side. Expand **Driver notes** to read the generated comments. Selecting a
+note jumps to its original comment line. Right-click a write to copy its
+expression or return to its instance wiring.
 
 | Cursor | F12 | Shift+F12 |
 | --- | --- | --- |
@@ -161,11 +178,15 @@ instruction name to filter the folded list.
 
 ## Reading a design
 
-Click a tab or press Tab to switch views. Filter by name or detail, even
-inside folded groups. Click a heading to toggle it or use the arrow keys and
-Enter. Esc clears the filter, then returns focus to the editor. **Pin** keeps
+Click a tab or press Tab to switch views. Search by combining words in any
+order. For example, `signals 7b offset` finds seven-bit offset signals even
+when **Signals** is folded. Click a heading to toggle it or use the arrow
+keys and Enter. Esc clears the search and restores your previous position.
+Press Esc again to return focus to the editor. **Pin** keeps
 the current results while you follow links. Press Space in the sidebar with an
-empty filter to toggle it. Unpin after editing to refresh the locations.
+empty filter to toggle it. All three **Signals** tabs share the current path
+and pin. Opening source from a path keeps that path pinned. Unpin to follow
+the editor again. Switching to another group returns to the editor cursor.
 Each tab remembers its own search and folds. Ctrl+C copies the selected
 label. Shift+F10 opens the row menu. Left and Right navigate section headings.
 

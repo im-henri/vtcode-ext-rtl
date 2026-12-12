@@ -1,7 +1,7 @@
 {
   "id": "vtcode.rtl",
   "name": "RTL Navigator",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
   "main": "rtl.wasm",
@@ -22,9 +22,9 @@
   "sidebarViews": [
     { "id": "design", "group": "Browse", "title": "RTL · Outline", "description": "Symbols in this file" },
     { "id": "hierarchy", "group": "Browse", "title": "RTL · Hierarchy", "description": "Parents and children", "inspect": false },
-    { "id": "trace", "group": "Signals", "title": "RTL · Uses", "description": "Reads, writes and wiring" },
-    { "id": "flow", "group": "Signals", "title": "RTL · Drivers & loads", "description": "Direct dependencies" },
-    { "id": "graph", "group": "Signals", "title": "RTL · Graph", "description": "Trace across modules", "sourceFirst": true },
+    { "id": "trace", "group": "Signals", "shareTrail": true, "title": "RTL · Uses", "description": "Reads, writes and wiring" },
+    { "id": "flow", "group": "Signals", "shareTrail": true, "title": "RTL · Drivers & loads", "description": "Direct dependencies" },
+    { "id": "graph", "group": "Signals", "shareTrail": true, "title": "RTL · Graph", "description": "Trace across modules", "sourceFirst": true },
     { "id": "clocks", "group": "Review", "title": "RTL · Clocks", "description": "Edges and registers", "inspect": false },
     { "id": "checks", "group": "Review", "title": "RTL · Port checks", "description": "Widths and missing ports", "inspect": false }
   ]

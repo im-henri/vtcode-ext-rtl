@@ -167,7 +167,10 @@ fn sidebar_summary_has_one_declaration_link_and_keeps_each_use_separate() {
     let mut n = fixture();
     let rows = at(&mut n, TOP, "data, sum", "vtcode/inspect");
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["openView"], "trace");
+    assert_eq!(rows[2]["label"], "1 write · 1 read");
+    assert!(rows[2].get("location").is_none());
     assert_eq!(rows[0]["label"], "top.sv");
     assert_eq!(rows[0]["detail"], "L3");
     assert!(rows[0].get("location").is_none());
@@ -193,6 +196,29 @@ fn sidebar_summary_has_one_declaration_link_and_keeps_each_use_separate() {
         assert_eq!(rows[1]["detail"], "Input · 32 bits");
         assert_eq!(rows[1]["location"]["uri"], CHILD);
     }
+}
+
+#[test]
+fn outline_counts_read_sites_once_and_limits_high_fanout_work() {
+    let mut n = Navigator::default();
+    add(
+        &mut n,
+        TOP,
+        "module demo(input a, output y); assign y = a ^ a; endmodule",
+    );
+    let rows = at(&mut n, TOP, "a,", "vtcode/inspect");
+    assert_eq!(rows[2]["label"], "1 read");
+    add(
+        &mut n,
+        TOP,
+        &format!(
+            "module demo(input a, output y); assign y = {}a; endmodule",
+            "a ^ ".repeat(600)
+        ),
+    );
+    let rows = at(&mut n, TOP, "a,", "vtcode/inspect");
+    assert_eq!(rows[2]["label"], "Find reads and writes");
+    assert_eq!(rows[2]["openView"], "trace");
 }
 
 #[test]
@@ -1105,7 +1131,25 @@ endmodule",
         .unwrap();
     assert_eq!(bit["actions"][0]["action"]["copy"], "f(a,b)");
     let rows = flow_at(&n, TOP, "y[7]");
-    assert!(rows.iter().any(|r| r["label"] == "Effects: q"));
+    assert_eq!(rows[0]["kind"], "focus");
+    let note = rows.iter().find(|r| r["label"] == "Effects: q").unwrap();
+    assert_eq!(
+        note["location"]["range"]["start"],
+        json!({"line":6,"character":3})
+    );
+    let group = rows.iter().find(|r| r["label"] == "Driver notes").unwrap();
+    assert_eq!(group["collapsed"], true);
+    let code = rows.iter().find(|r| r["kind"] == "code").unwrap();
+    assert_eq!(
+        code["location"]["range"]["start"],
+        json!({"line":7,"character":14})
+    );
+    let driver = rows.iter().find(|r| r["kind"] == "write").unwrap();
+    assert_eq!(driver["label"], "Driver · top.sv");
+    assert_eq!(
+        driver["location"]["range"]["start"],
+        json!({"line":7,"character":7})
+    );
     assert!(rows.iter().all(|r| r["label"] != "y"));
 }
 
@@ -1185,6 +1229,23 @@ fn graph_follows_concrete_instance_through_nested_modules() {
             .iter()
             .any(|r| r["action"]["copy"] == "second.a")
     );
+    for view in ["trace", "flow"] {
+        let mut linked = q.clone();
+        linked["view"] = json!(view);
+        let rows = n.request("vtcode/inspect", &linked);
+        let rows = rows.as_array().unwrap();
+        assert!(rows.iter().any(|r| {
+            r["label"] == "a"
+                && r["sourceLine"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("module alu("))
+        }));
+        assert!(
+            rows.iter().any(|r| r["label"] == "second · z"),
+            "{view}: {rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r["label"] == "first · x"));
+    }
     let rows = graph_rows(&n, &graph_params(&n, CHILD, "a,output"));
     assert!(
         rows.iter()
@@ -1318,6 +1379,17 @@ fn graph_bit_numbering_survives_registers_and_aliases() {
             rows.iter()
                 .any(|r| r["kind"] == "focus" && r["label"] == name)
         );
+        for view in ["trace", "flow"] {
+            let mut linked = q.clone();
+            linked["view"] = json!(view);
+            let rows = graph_rows(&n, &linked);
+            assert_eq!(rows[0]["label"], name);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r["label"] == "bus[11]" && r["kind"] == "focus")
+            );
+        }
     }
     let rows = graph_rows(&n, &q);
     let focus = rows.iter().find(|r| r["kind"] == "focus").unwrap();
