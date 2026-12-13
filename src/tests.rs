@@ -1726,6 +1726,160 @@ fn visible_hints(n: &Navigator, uri: &str) -> Value {
 }
 
 #[test]
+fn files_show_index_membership_and_open_the_right_source() {
+    let mut n = fixture();
+    let unused = "file:///ws/core/empty.vhd";
+    add(&mut n, unused, "");
+    let params = json!({"view":"files","textDocument":{"uri":TOP}});
+    let rows = n.request("vtcode/sidebar", &params);
+    assert_eq!(rows[0]["label"], "Active files");
+    assert_eq!(rows[0]["detail"], "5");
+    let list = rows.as_array().unwrap();
+    let files = list
+        .iter()
+        .filter(|r| r["location"].is_object())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), n.docs.len());
+    assert_eq!(files[0]["label"], "defs and constants.vh");
+    assert_eq!(
+        files[0]["actions"][0]["action"]["copy"],
+        "/ws/core/defs and constants.vh"
+    );
+    assert_eq!(files[1]["location"], file_location(unused));
+    assert_eq!(files[2]["kind"], "focus");
+    assert_eq!(files[2]["detail"], "current");
+    assert_eq!(files[2]["location"]["range"]["start"]["line"], 1);
+    assert_eq!(files[3]["location"]["uri"], CHILD);
+    assert_eq!(files[4]["location"]["uri"], "file:///ws/other/alu.sv");
+    let groups = list
+        .iter()
+        .filter(|r| r["kind"] == "section")
+        .map(|r| r["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(groups, ["ws/core/", "ws/core/rtl/", "ws/other/"]);
+    assert!(n.request("vtcode/inspect", &params).is_null());
+    // Replacing a buffer updates its preview without duplicating it.
+    add(&mut n, CHILD, "\n\nmodule changed; endmodule");
+    let changed = n.request("vtcode/sidebar", &params);
+    assert_eq!(changed[0]["detail"], "5");
+    let new = changed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["location"]["uri"] == CHILD)
+        .unwrap();
+    assert_eq!(new["location"]["range"]["start"]["line"], 2);
+    assert_eq!(new["sourceLine"], "module changed; endmodule");
+    n.request(
+        "textDocument/didClose",
+        &json!({"textDocument":{"uri":CHILD}}),
+    );
+    let after = n.request("vtcode/sidebar", &params);
+    assert_eq!(after[0]["detail"], "4");
+    assert!(!after.to_string().contains("core/rtl/"));
+}
+
+#[test]
+fn files_without_editor_list_members_without_marking_any_as_current() {
+    let mut n = fixture();
+    let params = json!({"view":"files", "sourceBrowser":true});
+    let response = n.request("vtcode/sidebar", &params);
+    let rows = response.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["location"].is_object())
+            .count(),
+        n.docs.len()
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row["kind"] == "file" || row["kind"] == "section")
+    );
+    assert!(n.request("vtcode/inspect", &params).is_null());
+    assert!(
+        n.request("vtcode/sidebar", &json!({"view":"design"}))
+            .is_null()
+    );
+}
+
+#[test]
+fn files_browser_groups_only_subfolders_and_never_invents_a_member() {
+    let mut n = Navigator::default();
+    let browser =
+        |uri: &str| json!({"view":"files","sourceBrowser":true,"textDocument":{"uri":uri}});
+    assert_eq!(n.request("vtcode/sidebar", &browser(TOP)), json!([]));
+    add(&mut n, TOP, SOURCE);
+    add(&mut n, CHILD, "module alu; endmodule");
+    for i in 0..15 {
+        add(&mut n, &format!("file:///ws/core/control/c{i}.sv"), "");
+    }
+    let rows = n.request("vtcode/sidebar", &browser(CHILD));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows[0]["label"], "top.sv");
+    assert_eq!(rows[1]["label"], "control");
+    assert_eq!(rows[1]["collapsed"], true);
+    assert_eq!(rows[17]["label"], "rtl");
+    assert_ne!(rows[17]["collapsed"], true);
+    assert_eq!(rows[18]["kind"], "focus");
+    assert_eq!(rows[18]["depth"], 1);
+    assert_eq!(rows[18]["location"]["uri"], CHILD);
+    let outside = n.request("vtcode/sidebar", &browser("file:///ws/other.sv"));
+    assert_eq!(outside[0]["label"], "Current file outside selection");
+    assert!(!outside.to_string().contains("other.sv"));
+    assert!(!outside.to_string().contains("Active files"));
+    // Choosing one flat folder should show the files directly, including
+    // when the editor still belongs to the previous design.
+    for uri in [TOP, CHILD] {
+        n.request(
+            "textDocument/didClose",
+            &json!({"textDocument":{"uri":uri}}),
+        );
+    }
+    let flat = n.request("vtcode/sidebar", &browser(TOP));
+    assert_eq!(flat.as_array().unwrap().len(), 16);
+    assert_eq!(flat[1]["label"], "c0.sv");
+    assert!(!flat.to_string().contains("\"section\""));
+}
+
+#[test]
+fn files_return_every_path_within_sidebar_and_reply_limits() {
+    fn visit(n: &mut Navigator, trail: &mut Vec<String>, found: &mut HashSet<String>) {
+        assert!(trail.len() <= 3);
+        let params = json!({"view":"files","textDocument":{"uri":TOP},"trail":trail});
+        let rows = n.request("vtcode/inspect", &params);
+        assert!(serde_json::to_vec(&rows).unwrap().len() < 2 << 20);
+        let rows = rows.as_array().unwrap();
+        assert!(rows.len() <= 3500);
+        for row in rows {
+            if let Some(uri) = row["location"]["uri"].as_str() {
+                assert!(found.insert(uri.into()), "duplicate {uri}");
+            }
+            if let Some(nav) = row["navigation"]["push"].as_str() {
+                trail.push(nav.to_owned());
+                visit(n, trail, found);
+                trail.pop();
+            }
+        }
+    }
+    let mut n = Navigator::default();
+    add(&mut n, TOP, "module top; endmodule");
+    for i in 0..8191 {
+        let dir = if i < 6000 {
+            "core".into()
+        } else {
+            format!("branch_{i:04}")
+        };
+        add(&mut n, &format!("file:///ws/{dir}/block_{i:04}.sv"), "");
+    }
+    let params = json!({"view":"files","textDocument":{"uri":TOP}});
+    assert!(n.request("vtcode/sidebar", &params).is_null());
+    let mut found = HashSet::new();
+    visit(&mut n, &mut Vec::new(), &mut found);
+    assert_eq!(found.len(), 8192);
+    assert!(n.docs.keys().all(|uri| found.contains(uri)));
+}
+
+#[test]
 fn unrelated_decoders_do_not_supply_a_guess_when_designs_tie() {
     let remote = ["file:///ws/a/Decoder.sv", "file:///ws/b/Decoder.sv"];
     for order in [remote, [remote[1], remote[0]]] {

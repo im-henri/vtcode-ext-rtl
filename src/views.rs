@@ -525,7 +525,6 @@ impl Navigator {
             .units()
             .filter(|s| s.decl.kind == "module")
             .collect::<Vec<_>>();
-        names.sort_by_key(|s| (s.name(), s.uri));
         if names.is_empty() {
             if rows.is_empty() {
                 rows.push(row("info", "Open a module or entity", "", None));
@@ -542,6 +541,15 @@ impl Navigator {
             names.len(),
         );
         rows.last_mut().unwrap().collapsed = names.len() > 6;
+        // Moving through Hierarchy on the way to Files must not exhaust the
+        // worker on a large index. Only format locations that fit the view.
+        let room = 3500usize.saturating_sub(rows.len() + 1);
+        if names.len() > room {
+            rows.push(row("info", "Search all units", "Ctrl+T", None));
+            names.select_nth_unstable_by_key(room, |s| (s.name(), s.uri));
+            names.truncate(room);
+        }
+        names.sort_unstable_by_key(|s| (s.name(), s.uri));
         for symbol in names {
             rows.push(row(
                 "module",

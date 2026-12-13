@@ -1,6 +1,7 @@
 mod bits;
 mod clocks;
 mod features;
+mod files;
 mod flow;
 mod hover;
 mod literals;
@@ -29,6 +30,7 @@ vtcode_extension_api::language_server!(Navigator);
 #[derive(Default)]
 pub struct Navigator {
     docs: HashMap<String, Document>,
+    files: files::Index,
     globals: HashMap<String, Vec<String>>,
     dirty: HashSet<String>,
     routes: std::cell::OnceCell<network::Workspace>,
@@ -134,7 +136,11 @@ impl Navigator {
                 .or_default()
                 .push(uri.clone());
         }
-        self.docs.insert(uri, doc);
+        let entry = self.docs.entry(uri);
+        if let std::collections::hash_map::Entry::Vacant(new) = &entry {
+            self.files.add(new.key());
+        }
+        entry.insert_entry(doc);
     }
 
     fn include<'a>(&'a self, uri: &str, quoted: &str) -> Option<&'a str> {
@@ -343,7 +349,11 @@ impl Navigator {
     }
 
     fn query(&self, method: &str, params: &Value) -> Value {
-        let Some(uri) = params["textDocument"]["uri"].as_str() else {
+        let uri = params["textDocument"]["uri"].as_str();
+        if matches!(method, "vtcode/sidebar" | "vtcode/inspect") && params["view"] == "files" {
+            return self.active_files(uri.unwrap_or_default(), method, params);
+        }
+        let Some(uri) = uri else {
             return Value::Null;
         };
         let Some(doc) = self.docs.get(uri) else {
@@ -509,7 +519,9 @@ impl LanguageServer for Navigator {
                     self.revision += 1;
                     self.relink_vhdl |= vhdl::handles(uri);
                     self.remove_globals(uri);
-                    self.docs.remove(uri);
+                    if self.docs.remove(uri).is_some() {
+                        self.files.remove(uri);
+                    }
                 }
                 return Value::Null;
             }

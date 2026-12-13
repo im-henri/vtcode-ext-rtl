@@ -13,36 +13,80 @@ definition, or right-click a signal and choose **Open signal graph**.
 If you previously installed a local build, move it out of the extensions
 folder before installing the marketplace version.
 
+## See which files are active
+
+In VTCode 0.12.0, open an HDL file and select **◈ RTL Navigator → Browse → Files**.
+You can also right-click in the editor and choose **Show active RTL files**.
+
+On VTCode builds with the new source browser, **Files** has its own row
+below the view tabs. It is available from Browse, Signals and Review.
+Select the row again to return to the last tool.
+
+The count includes every indexed source and header, even unopened files
+and files that declare no modules.
+
+- Expand a folder to see its files. The number beside each folder counts
+  files directly in it. Right-click a heading for **Collapse all** or
+  **Expand all**.
+- Type a filename or folder name to filter. For example, `control decoder`
+  finds filenames containing `decoder` in the `control` folder. Press Esc
+  to clear the filter.
+- The current file is highlighted. Click a file or press Enter to open
+  its first design unit, or the start of the file if it has none.
+  Right-click a file for **Copy file path**.
+- Large indexes start with a folder picker. Select a folder and, if
+  needed, a group of files. Filtering applies to the current level.
+  Use **Back** or Backspace to return to the previous level.
+
 ## Choose the files in a design
 
-**Using VTCode 0.12.0?** Open the individual design folder as your workspace
+**VTCode 0.12.0** users can open the individual design folder as a workspace
 to isolate it. This release of VTCode indexes the workspace and has no
-source selector. RTL Navigator 0.8.1 still leaves equally ranked definitions
-unresolved to avoid showing port widths from the wrong module.
+source selector. **Browse → Files** still shows what the editor supplied.
+Equally ranked definitions are left unresolved to avoid showing port widths
+from the wrong module.
 
 ### VTCode builds with source selection
 
-The **Folder** row in RTL Navigator shows the active source folder and
-file count. Open the top level first. The navigator includes sources in
-that folder and its subfolders, so following an instance into a subfolder
-keeps the parent available. Opening an unrelated design switches to its
-folder. Unsaved changes in the active design take precedence over disk.
+The **Files** row shows **Folder** or **List**, the active source name
+and the indexed file count. Hover over the row to see the workspace path.
+Use **↻ Refresh** or F5 in Files to rescan.
+With no file open, the navigator opens directly in Files. Choose sources
+before opening your first file. Closing the last editor leaves the design
+available for browsing.
 
-Click this row or press **Alt+S** with the sidebar focused to change sources.
+In an empty window, use **View: Show Extension Views** or the ◈ button.
+Choosing a folder opens it as a workspace. Choosing a list opens its
+containing folder as the workspace. If a list refers to sibling folders,
+open their common parent in VTCode first. Browse within the workspace or
+paste a path into the bottom field. Relative paths start in the displayed folder.
 
-- Choose a parent folder if the design spans sibling directories.
-- Choose a **List** to restrict navigation to a specific set of files.
-  The row then shows **List** and the selected filename. Lists are optional
-  and only used when selected. Choose a folder again to leave list mode.
-- Select the checked entry to refresh it. The row flags partial results and
-  skipped files. Selections last for the current session.
+- **Choose folder…** → **Use folder** indexes matching sources in the chosen
+  folder and its subfolders. This also leaves file list mode.
+- **Choose file list…** → **Use file list** restricts the index to the
+  sources in a selected `.f`, `.F`, `.flist` or `.files` file. The header
+  shows **List** and the filename. A list is only used when you select it.
 
-The menu finds `.f`, `.F`, `.flist` and `.files` files in the current folder
-and its parents up to the workspace root. Include the active file and use one
-source path per line, absolute inside the workspace or relative to the list.
+When you start with an HDL file, its folder and subfolders are used by
+default. Following an instance into a subfolder keeps the parent available.
+Opening an unrelated design switches to its folder. Unsaved edits take
+precedence over disk.
+
+The editor stays put. If the selection excludes the open file, **Files**
+shows a notice. Open a file in the new selection to explore its design.
+In larger designs the folder containing the current file opens automatically.
+Other folders start collapsed. The header flags skipped files and limits.
+
+Click **⋯** on the Files row or press **Alt+S** with the sidebar focused
+to refresh, return to the editor file's folder or pick a nearby list. Nearby
+list shortcuts require the current file to be a member. Selections last for
+the current session.
+
+Use one source path per line, absolute inside the workspace or relative to the list.
 Compiler switches and nested lists are not expanded. For a copied design,
 an absolute list can be rebased when the active file and its design folder
-uniquely identify the old root. The host never reads sources outside the
+uniquely identify the old root. Without an editor, all entries must agree
+on the same original folder matching the list's directory name. The host never reads sources outside the
 workspace from a list.
 
 ## Choose a view
@@ -54,6 +98,7 @@ the tools for that task. Each group remembers the last tool you used.
 | --- | --- |
 | Where is this declared? | Browse → Outline |
 | Where is this module used? What does it instantiate? | Browse → Hierarchy |
+| Which files are currently indexed? | Files (any view) |
 | Which lines read or write this net? How is this instance wired? | Signals → Uses |
 | Which signals directly drive or consume this value? | Signals → Drivers & loads |
 | How does a value travel through multiple instances? | Signals → Graph |

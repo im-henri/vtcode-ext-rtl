@@ -1,7 +1,7 @@
 {
   "id": "vtcode.rtl",
   "name": "RTL Navigator",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "repository": "https://github.com/im-henri/vtcode-ext-rtl",
   "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
@@ -17,6 +17,7 @@
     { "title": "Show drivers and loads", "when": "word", "action": { "view": "flow" } },
     { "title": "Open signal graph", "when": "word", "action": { "view": "graph" } },
     { "title": "Browse file outline", "action": { "view": "design" } },
+    { "title": "Show active RTL files", "action": { "view": "files" } },
     { "title": "Browse module hierarchy", "action": { "view": "hierarchy" } },
     { "title": "Review clocked logic", "action": { "view": "clocks" } },
     { "title": "Check port connections", "action": { "view": "checks" } }
@@ -24,6 +25,7 @@
   "sidebarViews": [
     { "id": "design", "group": "Browse", "title": "RTL · Outline", "description": "Symbols in this file" },
     { "id": "hierarchy", "group": "Browse", "title": "RTL · Hierarchy", "description": "Parents and children", "inspect": false },
+    { "id": "files", "group": "Browse", "title": "RTL · Files", "description": "Indexed sources", "sourceBrowser": true },
     { "id": "trace", "group": "Signals", "shareTrail": true, "title": "RTL · Uses", "description": "Reads, writes and wiring" },
     { "id": "flow", "group": "Signals", "shareTrail": true, "title": "RTL · Drivers & loads", "description": "Direct dependencies" },
     { "id": "graph", "group": "Signals", "shareTrail": true, "title": "RTL · Graph", "description": "Trace across modules", "sourceFirst": true },
