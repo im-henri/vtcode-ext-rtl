@@ -55,6 +55,12 @@ With no file open, the navigator opens directly in Files. Choose sources
 before opening your first file. Closing the last editor leaves the design
 available for browsing.
 
+In remote workspaces, install RTL Navigator on the computer running the
+VTCode client. Remote source selection requires a client and headless service
+that both support remote Wasm language sources (protocol 39 or newer).
+Choose a folder or file list inside the remote workspace. The remote host
+resolves paths in the list, and the extension indexes the sources locally.
+
 In an empty window, use **View: Show Extension Views** or the ◈ button.
 Choosing a folder opens it as a workspace. Choosing a list opens its
 containing folder as the workspace. If a list refers to sibling folders,
@@ -404,7 +410,7 @@ uses its relative path, then a suffix match among indexed files. Duplicate
 symbols prefer explicit includes and nearby directories. If definitions tie,
 narrow the source folder or choose a list that includes just one copy.
 
-VTCode supplies matching local workspace files and UTF-8 deltas for live edits.
+VTCode supplies matching workspace files and UTF-8 deltas for live edits.
 Hidden and common build directories are skipped. The host limits scanning to
 8,192 files, 32 MiB total and 8 MiB per file. The outline shows up to 3,500
 rows, search up to 256 symbols, and references up to 4,096 matches.
