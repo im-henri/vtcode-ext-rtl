@@ -60,6 +60,9 @@ VTCode client. Remote source selection requires a client and headless service
 that both support remote Wasm language sources (protocol 39 or newer).
 Choose a folder or file list inside the remote workspace. The remote host
 resolves paths in the list, and the extension indexes the sources locally.
+The host stores the workspace by its real path. You can still type or list
+another spelling of it, such as a linked home folder; VTCode asks the host
+where that path really is.
 
 In an empty window, use **View: Show Extension Views** or the ◈ button.
 Choosing a folder opens it as a workspace. Choosing a list opens its
@@ -89,6 +92,8 @@ list shortcuts require the current file to be a member. Selections last for
 the current session.
 
 Use one source path per line, absolute inside the workspace or relative to the list.
+You can choose, or list sources in, generated and hidden folders such as
+`build` or `.bender`. Links must point inside the workspace.
 Compiler switches and nested lists are not expanded. For a copied design,
 an absolute list can be rebased when the active file and its design folder
 uniquely identify the old root. Without an editor, all entries must agree
@@ -411,7 +416,8 @@ symbols prefer explicit includes and nearby directories. If definitions tie,
 narrow the source folder or choose a list that includes just one copy.
 
 VTCode supplies matching workspace files and UTF-8 deltas for live edits.
-Hidden and common build directories are skipped. The host limits scanning to
+Folder scans skip hidden and common build directories below the chosen
+folder. The host limits scanning to
 8,192 files, 32 MiB total and 8 MiB per file. The outline shows up to 3,500
 rows, search up to 256 symbols, and references up to 4,096 matches.
 Uses limits previews to 96 per group. Drivers & loads displays up to 80 local links
