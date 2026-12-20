@@ -1,7 +1,7 @@
 {
   "id": "vtcode.rtl",
   "name": "RTL Navigator",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "repository": "https://github.com/im-henri/vtcode-ext-rtl",
   "description": "Explore VHDL, Verilog and SystemVerilog with semantic highlighting, completion and navigation. Right-click to trace bits to their drivers, inspect clocked logic, explore signal flow and check connections.",
   "apiVersion": "3",
