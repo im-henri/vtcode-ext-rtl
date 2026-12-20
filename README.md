@@ -15,7 +15,8 @@ folder before installing the marketplace version.
 
 ## See which files are active
 
-In VTCode 0.12.0, open an HDL file and select **◈ RTL Navigator → Browse → Files**.
+Open an HDL file and select **RTL → Browse → Files** in the activity bar
+(**◈ RTL Navigator** in VTCode 0.23.0 and older).
 You can also right-click in the editor and choose **Show active RTL files**.
 
 On VTCode builds with the new source browser, **Files** has its own row
@@ -64,7 +65,8 @@ The host stores the workspace by its real path. You can still type or list
 another spelling of it, such as a linked home folder; VTCode asks the host
 where that path really is.
 
-In an empty window, use **View: Show Extension Views** or the ◈ button.
+In an empty window, click **◈** in the activity bar to load extensions, then
+open **RTL**.
 Choosing a folder opens it as a workspace. Choosing a list opens its
 containing folder as the workspace. If a list refers to sibling folders,
 open their common parent in VTCode first. Browse within the workspace or
@@ -102,7 +104,7 @@ workspace from a list.
 
 ## Choose a view
 
-Open **◈ RTL Navigator**. The first row chooses a task. The next row shows
+Open **RTL** in the activity bar. The first row chooses a task. The next row shows
 the tools for that task. Each group remembers the last tool you used.
 
 | Question | View |
@@ -187,7 +189,7 @@ suffixes are `.v`, `.vh`, `.sv` and `.svh`, including uppercase forms.
 | Shift+F12 | List references to the resolved declaration across indexed files |
 | Ctrl+T | Search workspace symbols, with exact matches first |
 | Alt+Left | Return to the previous location |
-| **◈** in the activity bar | Show the sidebar, also available via **View: Show Extension Views** |
+| **RTL** in the activity bar | Show the sidebar, also available via **View: Show RTL Navigator** |
 
 The two names in `.data_i(bus)` go to different places. Follow `data_i` to
 the input port in the child module, or follow `bus` to the parent signal.

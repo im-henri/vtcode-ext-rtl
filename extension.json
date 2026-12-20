@@ -22,14 +22,15 @@
     { "title": "Review clocked logic", "action": { "view": "clocks" } },
     { "title": "Check port connections", "action": { "view": "checks" } }
   ],
+  "sidebar": { "icon": "RTL" },
   "sidebarViews": [
-    { "id": "design", "group": "Browse", "title": "RTL · Outline", "description": "Symbols in this file" },
-    { "id": "hierarchy", "group": "Browse", "title": "RTL · Hierarchy", "description": "Parents and children", "inspect": false },
-    { "id": "files", "group": "Browse", "title": "RTL · Files", "description": "Indexed sources", "sourceBrowser": true },
-    { "id": "trace", "group": "Signals", "shareTrail": true, "title": "RTL · Uses", "description": "Reads, writes and wiring" },
-    { "id": "flow", "group": "Signals", "shareTrail": true, "title": "RTL · Drivers & loads", "description": "Direct dependencies" },
-    { "id": "graph", "group": "Signals", "shareTrail": true, "title": "RTL · Graph", "description": "Trace across modules", "sourceFirst": true },
-    { "id": "clocks", "group": "Review", "title": "RTL · Clocks", "description": "Edges and registers", "inspect": false },
-    { "id": "checks", "group": "Review", "title": "RTL · Port checks", "description": "Widths and missing ports", "inspect": false }
+    { "id": "design", "group": "Browse", "title": "Outline", "description": "Symbols in this file" },
+    { "id": "hierarchy", "group": "Browse", "title": "Hierarchy", "description": "Parents and children", "inspect": false },
+    { "id": "files", "group": "Browse", "title": "Files", "description": "Indexed sources", "sourceBrowser": true },
+    { "id": "trace", "group": "Signals", "shareTrail": true, "title": "Uses", "description": "Reads, writes and wiring" },
+    { "id": "flow", "group": "Signals", "shareTrail": true, "title": "Drivers & loads", "description": "Direct dependencies" },
+    { "id": "graph", "group": "Signals", "shareTrail": true, "title": "Graph", "description": "Trace across modules", "sourceFirst": true },
+    { "id": "clocks", "group": "Review", "title": "Clocks", "description": "Edges and registers", "inspect": false },
+    { "id": "checks", "group": "Review", "title": "Port checks", "description": "Widths and missing ports", "inspect": false }
   ]
 }
