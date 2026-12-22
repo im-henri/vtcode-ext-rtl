@@ -13,6 +13,42 @@ definition, or right-click a signal and choose **Open signal graph**.
 If you previously installed a local build, move it out of the extensions
 folder before installing the marketplace version.
 
+## Click through a design
+
+Ctrl+click (or F12) goes to the other end of whatever is under the pointer:
+
+| On | Goes to |
+| --- | --- |
+| A signal that is used | Its declaration |
+| A signal's own declaration | Its assignments, or the instance output that drives it |
+| An instance or module type | The module |
+| A module's own name | Every place that instantiates it |
+| A port's own declaration in a module | What each instance connects to it |
+| `.port(...)`, or an argument of a positional connection | The child port, or the signal |
+| `req.valid`, an imported name, `pkg::name` | The struct field or the package item |
+
+**Ctrl+F12** goes straight to the drivers of a signal from anywhere it is
+used, or to the instances of a module. **Shift+F12** lists every use,
+including the instances that connect the port in other files. The same
+commands are in the right-click menu.
+
+One answer opens directly. Several are listed with their source lines, a mark
+for reads, writes and connections, and their files. Type to filter the list
+and click a row or press Enter. Alt+Left returns.
+
+Hover over a signal to see what drives it, or over a module to see where it
+is instantiated. Click a row in the card to go there.
+
+**RTL → Browse → Hierarchy** opens in both directions, up to twelve levels:
+**Instantiated by** leads up to the testbench, **Instances** down to the
+leaves.
+
+Files do not have to be opened or listed first. The files you open are
+indexed, and modules, packages and instances elsewhere in the workspace are
+found by name when you ask for them. This needs a VTCode version with
+on-demand hardware sources (after 0.25.0). Older versions index the current
+folder, and only find what is in it.
+
 ## See which files are active
 
 Open an HDL file and select **RTL → Browse → Files** in the activity bar
@@ -23,8 +59,9 @@ On VTCode builds with the new source browser, **Files** has its own row
 below the view tabs. It is available from Browse, Signals and Review.
 Select the row again to return to the last tool.
 
-The count includes every indexed source and header, even unopened files
-and files that declare no modules.
+The count includes every source and header loaded so far. Following a name
+into another file adds that file. A folder or list you choose is loaded as a
+whole.
 
 - Expand a folder to see its files. The number beside each folder counts
   files directly in it. Right-click a heading for **Collapse all** or
@@ -78,13 +115,14 @@ paste a path into the bottom field. Relative paths start in the displayed folder
   sources in a selected `.f`, `.F`, `.flist` or `.files` file. The header
   shows **List** and the filename. A list is only used when you select it.
 
-When you start with an HDL file, its folder and subfolders are used by
-default. Following an instance into a subfolder keeps the parent available.
-Opening an unrelated design switches to its folder. Unsaved edits take
-precedence over disk.
+By default the whole workspace is searched, but only the files that belong
+together are loaded. Unsaved edits take precedence over disk. If the
+workspace holds several copies of a module, all of them are listed; choose a
+folder or list to look at just one design.
 
-The editor stays put. If the selection excludes the open file, **Files**
-shows a notice. Open a file in the new selection to explore its design.
+The editor stays put. Files you have open stay available next to the
+selection. Entries of a list that do not exist are counted in the header.
+A list without any source is refused and the previous sources are kept.
 In larger designs the folder containing the current file opens automatically.
 Other folders start collapsed. The header flags skipped files and limits.
 
@@ -141,7 +179,7 @@ the counts as text, or reset the signal when changing tabs.
 
 ## Mixed-language navigation
 
-Open a folder containing both sides of the design. One worker indexes
+Open a folder containing both sides of the design. One worker reads
 `.v`, `.vh`, `.sv`, `.svh`, `.vhd`, `.vhdl`, `.vho` and `.vht` files.
 F12 on the formal name in `valid => ready_i` or `.valid(ready_i)` opens
 the child port. F12 on `ready_i` opens the local signal. Hover shows the
@@ -184,9 +222,10 @@ suffixes are `.v`, `.vh`, `.sv` and `.svh`, including uppercase forms.
 | Inlay hints | Direction and width, grouped by port name on lines with multiple bindings |
 | Code completion | Local declarations, workspace types and macros, available named ports and parameter overrides after a dot |
 | Folding | Entities, architectures, processes, port maps, modules, functions and control blocks |
-| Hover | Direction, bit width, instance, connected endpoint, local uses, declaration and source location |
-| Ctrl+click or F12 | Follow a signal, function, macro, module type, instance, named port, parameter or quoted include |
-| Shift+F12 | List references to the resolved declaration across indexed files |
+| Hover | Direction, bit width, drivers, instances, connected endpoint, local uses and declaration. Rows with a file and line open on click |
+| Ctrl+click or F12 | Follow a signal, function, macro, module type, instance, port, field, parameter or quoted include. On a declaration, go to its drivers or instances |
+| Ctrl+F12 | Go to the drivers of a signal or the instances of a module |
+| Shift+F12 | List references to the resolved declaration in all files that use it |
 | Ctrl+T | Search workspace symbols, with exact matches first |
 | Alt+Left | Return to the previous location |
 | **RTL** in the activity bar | Show the sidebar, also available via **View: Show RTL Navigator** |
@@ -411,8 +450,8 @@ single-edge processes. Other forms such as `clk'event` require manual review.
 This is a navigation index. It tokenizes source, tracks common scopes, and
 binds declarations and named connections. It does not
 elaborate a design, evaluate conditional compilation, expand macros, interpret
-compiler flags, or run simulation or lint. Complex generate scopes, interfaces,
-package imports and computed types can be ambiguous. A literal include first
+compiler flags, or run simulation or lint. Complex generate scopes, interfaces
+and computed types can be ambiguous. A literal include first
 uses its relative path, then a suffix match among indexed files. Duplicate
 symbols prefer explicit includes and nearby directories. If definitions tie,
 narrow the source folder or choose a list that includes just one copy.
@@ -454,5 +493,5 @@ occurrences per driver query. The full-name references command remains
 available for broader searches.
 
 The semantic overlay covers up to 45,000 identifiers per file. Tracing uses
-source patterns for assignments and named connections. Complex expressions,
-positional connections and elaboration-dependent widths need manual review.
+source patterns for assignments and named connections. Complex expressions
+and elaboration-dependent widths need manual review.

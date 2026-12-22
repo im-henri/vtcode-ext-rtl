@@ -6,6 +6,7 @@ use bits::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use views::{copy, finish, jump, row, section};
+use vtcode_extension_api::language::Look;
 use vtcode_extension_api::language::{Navigation, Row};
 
 const PREVIEW: usize = 12;
@@ -17,41 +18,41 @@ const MAX_EDGES: usize = 60_000;
 struct Frame(usize, usize); // Parent file and instantiated type token.
 
 pub(super) struct Workspace {
-    files: Vec<String>,
     parents: HashMap<String, Vec<Frame>>,
 }
 
 impl Workspace {
     fn new(n: &Navigator) -> Self {
-        let mut files: Vec<_> = n.docs.keys().cloned().collect();
-        files.sort();
+        let mut files: Vec<_> = n.docs.iter().collect();
+        files.sort_by_key(|(uri, _)| *uri);
         let mut parents = HashMap::<String, Vec<Frame>>::new();
-        for (file, uri) in files.iter().enumerate() {
-            let d = &n.docs[uri];
-            for &ty in d.types.keys() {
+        for (uri, d) in files {
+            let Some(&file) = n.ids.get(uri) else {
+                continue;
+            };
+            let mut types: Vec<_> = d.types.keys().copied().collect();
+            types.sort_unstable();
+            for ty in types {
                 parents
                     .entry(d.text(ty).to_ascii_lowercase())
                     .or_default()
                     .push(Frame(file, ty));
             }
         }
-        for hits in parents.values_mut() {
-            hits.sort_by_key(|f| (f.0, f.1));
-        }
-        Self { files, parents }
-    }
-    fn id(&self, uri: &str) -> Option<usize> {
-        self.files.binary_search_by(|s| s.as_str().cmp(uri)).ok()
+        Self { parents }
     }
     fn file<'a>(&'a self, n: &'a Navigator, id: usize) -> Option<(&'a str, &'a Document)> {
-        let uri = self.files.get(id)?;
+        let uri = n.names.get(id)?;
         Some((uri, n.docs.get(uri)?))
     }
 }
 
 #[derive(Clone, Copy)]
 struct Binding {
+    /// The port's name, or the first token of a positional connection.
     port: usize,
+    ty: usize,
+    position: Option<usize>,
     token: usize,
     decl: usize,
     direct: bool,
@@ -119,13 +120,20 @@ impl Document {
             let mut ports: Vec<_> = self.connections.iter().collect();
             ports.sort_unstable_by_key(|(i, _)| **i);
             let mut budget = 200_000usize;
-            'ports: for (&port, &ty) in ports {
+            let named = ports.into_iter().filter_map(|(&port, &ty)| {
                 if self.is_param(ty, port) {
-                    continue;
+                    return None;
                 }
-                let Some((begin, end)) = self.association(port) else {
-                    continue;
-                };
+                let (begin, end) = self.association(port)?;
+                Some((port, ty, None, begin, end))
+            });
+            let mut placed: Vec<_> = self.actuals().positional.iter().collect();
+            placed.sort_unstable_by_key(|(i, _)| **i);
+            let placed = placed.into_iter().map(|(&i, a)| {
+                let ty = self.instances[a.instance].ty;
+                (i, ty, Some(a.position), i, a.end)
+            });
+            'ports: for (port, ty, position, begin, end) in named.chain(placed) {
                 for token in begin..end {
                     if budget == 0 {
                         wiring.truncated = true;
@@ -145,6 +153,8 @@ impl Document {
                         };
                         let b = Binding {
                             port,
+                            ty,
+                            position,
                             token,
                             decl,
                             direct: token == begin && after == end,
@@ -402,7 +412,7 @@ impl<'a> Neighbours<'a> {
         }
     }
 
-    fn children(&mut self, n: &'a Navigator, w: &'a Workspace, at: &Node, s: Symbol<'a>) {
+    fn children(&mut self, n: &'a Navigator, at: &Node, s: Symbol<'a>) {
         let d = s.doc;
         for b in d
             .wiring()
@@ -415,8 +425,8 @@ impl<'a> Neighbours<'a> {
             if !at.accepts(d, b.token) {
                 continue;
             }
-            let ty = d.connections[&b.port];
-            let Some(p) = n.member(s.uri, d.text(ty), d.text(b.port)) else {
+            let ty = b.ty;
+            let Some(p) = n.bound_port(s.uri, d, b) else {
                 self.partial = true;
                 continue;
             };
@@ -424,7 +434,7 @@ impl<'a> Neighbours<'a> {
                 continue;
             }
             let p = n.implementation(p);
-            let Some(file) = w.id(p.uri) else {
+            let Some(file) = n.ids.get(p.uri).copied() else {
                 continue;
             };
             let Some(decl) = p.doc.local(p.decl.scope, p.name()) else {
@@ -461,7 +471,7 @@ impl<'a> Neighbours<'a> {
                 bits,
                 path,
             };
-            let detail = d.text(d.decls[d.types[&ty]].name);
+            let detail = d.text(d.instance_at(ty, b.port).name);
             let site = (s.uri, d, b.port);
             if p.decl.kind != "input" && b.direct {
                 self.add(Group::Drivers, node.clone(), "output", site, detail);
@@ -479,6 +489,7 @@ impl<'a> Neighbours<'a> {
         let Some(owner) = s.owner() else {
             return;
         };
+        n.demand.want(Look::Instances, owner);
         let frames = match at.path.last() {
             Some(frame) => std::slice::from_ref(frame),
             None => w
@@ -490,7 +501,6 @@ impl<'a> Neighbours<'a> {
             let Some((uri, d)) = w.file(n, file) else {
                 continue;
             };
-            let inst = &d.decls[d.types[&ty]];
             for b in d
                 .wiring()
                 .instances
@@ -498,8 +508,8 @@ impl<'a> Neighbours<'a> {
                 .into_iter()
                 .flatten()
                 .filter(|b| {
-                    d.text(b.port).eq_ignore_ascii_case(s.name())
-                        && n.member(uri, d.text(ty), d.text(b.port))
+                    (b.position.is_some() || d.text(b.port).eq_ignore_ascii_case(s.name()))
+                        && n.bound_port(uri, d, b)
                             .is_some_and(|p| std::ptr::eq(n.implementation(p).decl, s.decl))
                 })
             {
@@ -526,7 +536,7 @@ impl<'a> Neighbours<'a> {
                     bits,
                     path,
                 };
-                let detail = d.text(inst.name);
+                let detail = d.text(d.instance_at(ty, b.port).name);
                 let site = (uri, d, b.token);
                 if s.decl.kind != "output" {
                     self.add(Group::Drivers, node.clone(), "input", site, detail);
@@ -664,7 +674,7 @@ impl<'a> Browser<'a> {
         }
         let mut next = Neighbours::default();
         next.local(&link.to, target);
-        next.children(self.n, self.w, &link.to, target);
+        next.children(self.n, &link.to, target);
         next.parents(self.n, self.w, &link.to, target);
         let total: usize = next
             .groups
@@ -721,7 +731,7 @@ impl<'a> Browser<'a> {
         let s = at.symbol(self.n, self.w)?;
         let mut links = Neighbours::default();
         links.local(at, s);
-        links.children(self.n, self.w, at, s);
+        links.children(self.n, at, s);
         links.parents(self.n, self.w, at, s);
         let mut rows = Vec::new();
         self.breadcrumbs(&mut rows);
@@ -833,7 +843,13 @@ impl<'a> Browser<'a> {
 }
 
 impl Navigator {
-    fn network_start(&self, w: &Workspace, uri: &str, d: &Document, at: usize) -> Option<Node> {
+    fn bound_port<'a>(&'a self, uri: &str, d: &Document, b: &Binding) -> Option<Symbol<'a>> {
+        match b.position {
+            Some(position) => self.port_at(self.global(uri, d.text(b.ty))?, position),
+            None => self.member(uri, d.text(b.ty), d.text(b.port)),
+        }
+    }
+    fn network_start(&self, uri: &str, d: &Document, at: usize) -> Option<Node> {
         let mut token = at;
         let mut bits = None;
         for i in (at.saturating_sub(5)..=at).rev() {
@@ -850,10 +866,10 @@ impl Navigator {
         if !flow::net(s.decl) {
             return None;
         }
-        let file = w.id(s.uri)?;
+        let file = *self.ids.get(s.uri)?;
         let decl = s.doc.local(s.decl.scope, s.name())?;
         let path = if let Some(&ty) = d.connections.get(&token) {
-            vec![Frame(w.id(uri)?, ty)]
+            vec![Frame(*self.ids.get(uri)?, ty)]
         } else {
             Vec::new()
         };
@@ -872,7 +888,7 @@ impl Navigator {
         params: &Value,
     ) -> Value {
         let w = self.routes.get_or_init(|| Workspace::new(self));
-        let Some(node) = at.and_then(|i| self.network_start(w, uri, d, i)) else {
+        let Some(node) = at.and_then(|i| self.network_start(uri, d, i)) else {
             return finish(vec![
                 row("info", "Select a signal in the editor", "", None),
                 row("reference", "Follow a path across modules", "", None),
@@ -885,7 +901,7 @@ impl Navigator {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .take(12)
+                .take(64)
                 .filter_map(|v| v.as_str().filter(|s| s.len() <= 128).map(str::to_owned))
                 .collect(),
             trail: vec![Route {

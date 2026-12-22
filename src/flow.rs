@@ -42,7 +42,22 @@ impl Graph {
             i += 1;
             if !matches!(
                 doc.text(i),
-                ":" | "(" | "=" | "<" | "[" | "+" | "-" | "&" | "|" | "^"
+                ":" | "("
+                    | "="
+                    | "<"
+                    | ">"
+                    | "["
+                    | "."
+                    | "+"
+                    | "-"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | ","
+                    | "}"
             ) || !syntax::identifier(doc.text(at))
                 || (at > 0 && doc.text(at - 1) == ".")
                 || !doc.assignment(at)
@@ -55,15 +70,25 @@ impl Graph {
             if !net(&doc.decls[dest]) {
                 continue;
             }
+            let joined = doc.concat_writes.contains_key(&at);
+            if let Some(op) = doc.vhdl.is_none().then(|| doc.assign_op(at)).flatten() {
+                i = op;
+            }
             while doc.select_open(i) {
                 i = doc.after(i);
             }
             let nonblocking = doc.text(i) == "<"
+                && doc.text(i + 1) == "="
                 && doc
                     .vhdl
                     .as_ref()
                     .is_none_or(|v| v.clocked_scopes.contains(&doc.scope_at[at]));
-            i += if doc.text(i) == "=" { 1 } else { 2 };
+            i += match (doc.text(i), doc.text(i + 1)) {
+                ("=", _) => 1,
+                ("<", "<") | (">", ">") if doc.text(i + 2) != "=" => 4,
+                ("<", "<") | (">", ">") => 3,
+                _ => 2,
+            };
             let mut depth = 0usize;
             while i < doc.tokens.len() {
                 let name = doc.text(i);
@@ -101,6 +126,10 @@ impl Graph {
                     _ => {}
                 }
                 i += 1;
+            }
+            // Every name in `{a, b} = c` depends on the same expression.
+            if joined {
+                i = at + 1;
             }
         }
         graph
@@ -146,24 +175,32 @@ impl Navigator {
     fn boundaries(&self, s: Symbol<'_>, parent: Option<(&str, usize)>) -> Vec<Row> {
         let mut links = Vec::new();
         for &i in s.doc.hits(s.name()).into_iter().flatten() {
-            let (port, ty) = if s
+            let (port, inst) = if s
                 .doc
                 .implicit_net(i)
                 .is_some_and(|net| std::ptr::eq(net, s.decl))
             {
-                (self.resolve(s.uri, s.doc, i), s.doc.connections[&i])
+                (
+                    self.resolve(s.uri, s.doc, i),
+                    s.doc.instance_at(s.doc.connections[&i], i),
+                )
+            } else if !s
+                .doc
+                .local(s.doc.scope_at[i], s.name())
+                .is_some_and(|idx| std::ptr::eq(&s.doc.decls[idx], s.decl))
+            {
+                continue;
             } else if i >= 2
                 && let Some(&ty) = s.doc.connections.get(&(i - 2))
-                && s.doc
-                    .local(s.doc.scope_at[i], s.name())
-                    .is_some_and(|idx| std::ptr::eq(&s.doc.decls[idx], s.decl))
             {
-                (self.connected(s.uri, s.doc, i), ty)
+                (self.connected(s.uri, s.doc, i), s.doc.instance_at(ty, i))
+            } else if let Some(actual) = s.doc.actuals().positional.get(&i) {
+                let inst = &s.doc.instances[actual.instance];
+                (self.connected(s.uri, s.doc, i), &s.doc.decls[inst.decl])
             } else {
                 continue;
             };
             if let Some(port) = port {
-                let inst = &s.doc.decls[s.doc.types[&ty]];
                 let mut r = row(
                     port.decl.kind,
                     format!("{}.{}", port.owner().unwrap_or("local"), port.name()),
@@ -181,6 +218,17 @@ impl Navigator {
                     break;
                 }
             }
+        }
+        for (star, inst, port) in self.wildcards(s) {
+            let mut r = row(
+                port.decl.kind,
+                format!("{}.{}", port.owner().unwrap_or("local"), port.name()),
+                s.doc.text(s.doc.decls[inst.decl].name),
+                Some(port.location()),
+            );
+            r.actions
+                .push(jump("Go to instance wiring", location(s.uri, s.doc, star)));
+            links.push(r);
         }
         if matches!(s.decl.kind, "input" | "output" | "inout" | "parameter") {
             links.extend(self.parents(s, parent));

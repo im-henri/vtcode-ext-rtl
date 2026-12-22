@@ -224,6 +224,20 @@ impl Navigator {
                 .checked_sub(1)
                 .and_then(|i| doc.local(doc.scope_at[i], doc.text(i)))
                 .and_then(|idx| doc.decls[idx].target);
+            // Fields of a structure and signals of an interface.
+            if member.is_none()
+                && let Some(base) = dot
+                    .checked_sub(1)
+                    .filter(|&i| syntax::identifier(doc.text(i)) || doc.text(i) == "]")
+                && let Some(base) = doc.before_member(dot + 1).or(Some(base))
+                && let Some((_, owner, scope)) =
+                    self.resolve(uri, doc, base).and_then(|s| self.members(s))
+            {
+                for &idx in owner.scopes[scope].symbols.values() {
+                    offer(owner, &owner.decls[idx], 0);
+                }
+                return finish_choices(choices, false);
+            }
             let Some(ty) = member
                 .or_else(|| {
                     doc.instance_ends
@@ -296,21 +310,25 @@ impl Navigator {
                 }
             }
         }
-        choices.sort_unstable();
-        let incomplete = choices.len() > 128;
-        let items: Vec<_> = choices
-            .into_iter()
-            .take(128)
-            .map(|(_, name, kind, detail)| {
-                let mut item = json!({"label":name,"kind":kind,"detail":detail});
-                if associate {
-                    item["insertText"] = json!(format!("{name} => "));
-                }
-                item
-            })
-            .collect();
-        json!({"isIncomplete":incomplete,"items":items})
+        finish_choices(choices, associate)
     }
+}
+
+fn finish_choices(mut choices: Vec<(u8, String, i32, String)>, associate: bool) -> Value {
+    choices.sort_unstable();
+    let incomplete = choices.len() > 128;
+    let items: Vec<_> = choices
+        .into_iter()
+        .take(128)
+        .map(|(_, name, kind, detail)| {
+            let mut item = json!({"label":name,"kind":kind,"detail":detail});
+            if associate {
+                item["insertText"] = json!(format!("{name} => "));
+            }
+            item
+        })
+        .collect();
+    json!({"isIncomplete":incomplete,"items":items})
 }
 
 // VTCode paints the hints for one line after its source. Compact adjacent

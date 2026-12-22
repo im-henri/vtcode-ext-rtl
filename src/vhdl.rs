@@ -94,7 +94,7 @@ fn lex(text: &str) -> Vec<Token> {
     tokens
 }
 
-fn keyword(s: &str) -> bool {
+pub(super) fn keyword(s: &str) -> bool {
     matches!(
         s,
         "library"
@@ -321,6 +321,13 @@ impl<'a> Parser<'a> {
         let idx = self.doc.add(scope, "instance", label, label, ty);
         self.doc.decls[idx].target = Some(ty);
         self.doc.types.insert(ty, idx);
+        let slot = self.doc.instances.len();
+        self.doc.instances.push(syntax::Instance {
+            ty,
+            decl: idx,
+            open: 0,
+            end: 0,
+        });
         while matches!(self.t(p), "generic" | "port")
             && self.t(p + 1) == "map"
             && self.t(p + 2) == "("
@@ -349,6 +356,7 @@ impl<'a> Parser<'a> {
             p = (close + 1).min(self.words.len());
         }
         self.doc.instance_ends.insert(ty, p);
+        self.doc.instances[slot].end = p;
         self.fold(label, p);
         Some(p)
     }
@@ -700,6 +708,7 @@ impl Navigator {
         s
     }
     pub(super) fn link_architectures(&mut self) {
+        let before = self.inherited_ports();
         let mut bodies = Vec::new();
         for (uri, d) in &mut self.docs {
             let Some(v) = &mut d.vhdl else { continue };
@@ -764,6 +773,8 @@ impl Navigator {
                 links.push((uri.clone(), scope, use_at, decl.name, decl.kind, port));
             }
         }
+        // The same sources always give the same declaration numbers.
+        links.sort_by(|a, b| (&a.0, a.1, a.2, a.3).cmp(&(&b.0, b.1, b.2, b.3)));
         // Multiple architectures require elaboration to select an implementation.
         // Bind uses to declarations in each body, leave ambiguous graph edges out.
         let mut seen = HashSet::new();
@@ -789,5 +800,25 @@ impl Navigator {
                 impls.remove(&name);
             }
         }
+        // Graph steps name declarations by number.
+        let after = self.inherited_ports();
+        if before
+            .iter()
+            .any(|(uri, ports)| after.get(uri) != Some(ports))
+        {
+            self.revision += 1;
+        }
+    }
+
+    fn inherited_ports(&self) -> HashMap<String, Vec<usize>> {
+        self.docs
+            .iter()
+            .filter_map(|(uri, d)| {
+                let ports = &d.vhdl.as_ref()?.inherited;
+                let mut ports: Vec<_> = ports.keys().copied().collect();
+                ports.sort_unstable();
+                (!ports.is_empty()).then(|| (uri.clone(), ports))
+            })
+            .collect()
     }
 }

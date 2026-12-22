@@ -18,6 +18,7 @@ fn add(n: &mut Navigator, uri: &str, src: &str) {
             uri: uri.into(),
             version: None,
             range: None,
+            ..Default::default()
         },
         src,
     );
@@ -126,6 +127,7 @@ fn editor_deltas_are_lazy_and_utf16_positions_are_exact() {
                 uri: TOP.into(),
                 version: Some(v as i32),
                 range: Some([at, at + 3]),
+                ..Default::default()
             },
             "new",
         );
@@ -685,6 +687,7 @@ fn flow_is_lazy_scope_local_and_refreshes_after_edits() {
             uri: TOP.into(),
             version: Some(2),
             range: Some([start, start + 11]),
+            ..Default::default()
         },
         "b",
     );
@@ -875,6 +878,7 @@ fn follow_literal_selects_through_reversed_and_offset_bindings() {
             uri: CHILD.into(),
             version: Some(2),
             range: Some([offset, offset + 1]),
+            ..Default::default()
         },
         "0",
     );
@@ -1322,6 +1326,7 @@ fn graph_token_invalidation_and_incomplete_netlists() {
             uri: TOP.into(),
             version: Some(2),
             range: Some([i, i + 1]),
+            ..Default::default()
         },
         "3",
     );
@@ -2013,6 +2018,7 @@ fn instance_width_hints_follow_named_overrides_and_live_edits() {
             uri: TOP.into(),
             version: None,
             range: Some([pos, pos + 2]),
+            ..Default::default()
         },
         "16",
     );

@@ -1,10 +1,15 @@
 mod bits;
 mod clocks;
+#[cfg(test)]
+mod design_tests;
+mod explore;
 mod features;
 mod files;
 mod flow;
+mod hierarchy;
 mod hover;
 mod literals;
+mod needs;
 mod network;
 mod syntax;
 #[cfg(test)]
@@ -17,7 +22,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use syntax::{Decl, Document};
-use vtcode_extension_api::language::{LanguageServer, Update};
+use vtcode_extension_api::language::{LanguageServer, Look, Update};
 
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
@@ -34,7 +39,12 @@ pub struct Navigator {
     globals: HashMap<String, Vec<String>>,
     dirty: HashSet<String>,
     routes: std::cell::OnceCell<network::Workspace>,
+    /// Changes when declarations that a graph step can name have moved.
     revision: u64,
+    /// Numbers of files in graph steps. More sources never renumber them.
+    ids: HashMap<String, usize>,
+    names: Vec<String>,
+    demand: needs::Demand,
     relink_vhdl: bool,
 }
 
@@ -122,7 +132,12 @@ impl Navigator {
 
     fn parse(&mut self, uri: String, source: String) {
         self.routes.take();
-        self.revision += 1;
+        if self.docs.contains_key(&uri) {
+            self.revision += 1;
+        } else if !self.ids.contains_key(&uri) {
+            self.ids.insert(uri.clone(), self.names.len());
+            self.names.push(uri.clone());
+        }
         self.relink_vhdl |= vhdl::handles(&uri);
         self.remove_globals(&uri);
         let doc = if vhdl::handles(&uri) {
@@ -182,10 +197,27 @@ impl Navigator {
     }
 
     fn global<'a>(&'a self, from: &str, name: &str) -> Option<Symbol<'a>> {
-        let candidates = self.globals.get(&name.to_ascii_lowercase())?;
+        // Without a project list, sibling builds can export the same unit.
+        // Picking one of them would invent port widths.
+        match self.nearest(from, name)[..] {
+            [symbol] => Some(symbol),
+            _ => None,
+        }
+    }
+
+    /// The best definitions of a unit or macro, all equally near.
+    fn nearest<'a>(&'a self, from: &str, name: &str) -> Vec<Symbol<'a>> {
+        let source = self.docs.get(from);
+        let native = source.is_some_and(|d| d.vhdl.is_some());
+        if source.is_none_or(|d| d.lookup(0, name, native).is_none()) {
+            self.demand.want(Look::Definitions, name);
+        }
+        let Some(candidates) = self.globals.get(&name.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
         // Explicit includes take precedence over coincidental same-name macros.
         let included = if candidates.len() > 1 {
-            self.docs.get(from).and_then(|doc| {
+            source.and_then(|doc| {
                 doc.includes
                     .iter()
                     .filter_map(|&i| self.include(from, doc.text(i)))
@@ -194,9 +226,8 @@ impl Navigator {
         } else {
             None
         };
-        let native = self.docs.get(from).is_some_and(|d| d.vhdl.is_some());
-        let mut best = None;
-        let mut ambiguous = false;
+        let mut best = Vec::new();
+        let mut score = None;
         for uri in candidates {
             let doc = &self.docs[uri];
             let Some(index) = doc.lookup(0, name, native) else {
@@ -210,20 +241,16 @@ impl Navigator {
                 affinity(from, uri),
                 native == doc.vhdl.is_some(),
             );
-            match best {
-                Some((score, _)) if rank < score => continue,
-                Some((score, _)) if rank == score => {
-                    // Without a project list, sibling builds can export the same
-                    // unit. A lexical path tie-break would invent port widths.
-                    ambiguous = true;
-                }
-                _ => {
-                    best = Some((rank, symbol));
-                    ambiguous = false;
-                }
+            if score > Some(rank) {
+                continue;
             }
+            if score < Some(rank) {
+                best.clear();
+                score = Some(rank);
+            }
+            best.push(symbol);
         }
-        best.filter(|_| !ambiguous).map(|(_, symbol)| symbol)
+        best
     }
 
     fn member<'a>(&'a self, from: &str, ty: &str, name: &str) -> Option<Symbol<'a>> {
@@ -259,9 +286,10 @@ impl Navigator {
                 }
                 return self.member(uri, doc.text(i - 2), name);
             }
-            let prev = doc.local(doc.scope_at[i], doc.text(i - 2))?;
-            let ty = doc.decls[prev].target?;
-            return self.member(uri, doc.text(ty), name);
+            let base = self.resolve(uri, doc, doc.before_member(i)?)?;
+            let (uri, doc, scope) = self.members(base)?;
+            let decl = &doc.decls[doc.lookup(scope, name, false)?];
+            return Some(Symbol { uri, doc, decl });
         }
         if i >= 3 && doc.text(i - 1) == ":" && doc.text(i - 2) == ":" {
             return self.member(uri, doc.text(i - 3), name);
@@ -282,6 +310,11 @@ impl Navigator {
                     .or(Some(Symbol { uri, doc, decl }));
             }
             return Some(Symbol { uri, doc, decl });
+        }
+        for &pkg in &doc.imports {
+            if let Some(member) = self.member(uri, doc.text(pkg), name) {
+                return Some(member);
+            }
         }
         if let Some(v) = &doc.vhdl {
             if let Some(&owner) = doc.scopes[doc.scope_at[i]].owner.as_ref() {
@@ -308,6 +341,10 @@ impl Navigator {
         if let Some(decl) = doc.implicit_net(i) {
             return Some(Symbol { uri, doc, decl });
         }
+        if let Some(actual) = doc.actuals().positional.get(&i) {
+            let ty = doc.instances[actual.instance].ty;
+            return self.port_at(self.global(uri, doc.text(ty))?, actual.position);
+        }
         let other = if doc.connections.contains_key(&i) {
             doc.direct_actual(i).filter(|&token| token != i)?
         } else {
@@ -316,36 +353,96 @@ impl Navigator {
         self.resolve(uri, doc, other)
     }
 
-    fn references(&self, symbol: Symbol<'_>, only: Option<&str>, include_decl: bool) -> Value {
-        let mut refs = Vec::new();
-        for (uri, doc) in &self.docs {
-            if only.is_some_and(|target| target != uri) {
-                continue;
+    /// Tokens of `doc` that mean `symbol`.
+    fn occurrences<'a>(
+        &'a self,
+        uri: &'a str,
+        doc: &'a Document,
+        symbol: Symbol<'a>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let owner = symbol.owner();
+        let unit = matches!(symbol.decl.kind, "module" | "interface");
+        doc.candidates(symbol).filter(move |&i| {
+            if uri == symbol.uri
+                && doc
+                    .implicit_net(i)
+                    .is_some_and(|net| std::ptr::eq(net, symbol.decl))
+            {
+                return true;
             }
-            for i in doc.candidates(symbol) {
-                if !include_decl && uri == symbol.uri && i == symbol.decl.name {
+            // `.clk` of some other module is by far the most common namesake.
+            if let Some(&ty) = doc.connections.get(&i)
+                && !owner.is_some_and(|o| o.eq_ignore_ascii_case(doc.text(ty)))
+            {
+                return false;
+            }
+            if unit && doc.types.contains_key(&i) {
+                return self
+                    .nearest(uri, doc.text(i))
+                    .iter()
+                    .any(|s| std::ptr::eq(s.decl, symbol.decl));
+            }
+            self.resolve(uri, doc, i)
+                .is_some_and(|r| std::ptr::eq(r.decl, symbol.decl))
+        })
+    }
+
+    fn references(&self, symbol: Symbol<'_>, only: Option<&str>, include_decl: bool) -> Value {
+        if let Some(only) = only {
+            let Some(doc) = self.docs.get(only) else {
+                return Value::Null;
+            };
+            return Value::Array(
+                self.occurrences(only, doc, symbol)
+                    .filter(|&i| include_decl || only != symbol.uri || i != symbol.decl.name)
+                    .take(4096)
+                    .map(|i| json!({"range":doc.range(i)}))
+                    .collect(),
+            );
+        }
+        self.want_uses(symbol);
+        let mut found = Vec::new();
+        'files: for (uri, doc) in &self.docs {
+            for i in self.occurrences(uri, doc, symbol) {
+                let declared = uri == symbol.uri && i == symbol.decl.name;
+                if declared && !include_decl {
                     continue;
                 }
-                if self
-                    .resolve(uri, doc, i)
-                    .is_some_and(|r| std::ptr::eq(r.decl, symbol.decl))
-                    || (uri == symbol.uri
-                        && doc
-                            .implicit_net(i)
-                            .is_some_and(|net| std::ptr::eq(net, symbol.decl)))
-                {
-                    refs.push(if only.is_some() {
-                        json!({"range":doc.range(i)})
-                    } else {
-                        location(uri, doc, i)
-                    });
-                    if refs.len() >= 4096 {
-                        return Value::Array(refs);
-                    }
+                let kind = if declared {
+                    symbol.decl.kind
+                } else if doc.types.contains_key(&i) {
+                    "instance"
+                } else if doc.connections.contains_key(&i) {
+                    "connection"
+                } else if doc.assignment(i) {
+                    "write"
+                } else {
+                    "read"
+                };
+                found.push(explore::Target {
+                    uri,
+                    doc,
+                    at: i,
+                    kind,
+                });
+                if found.len() >= 4096 {
+                    break 'files;
                 }
             }
         }
-        Value::Array(refs)
+        if matches!(symbol.decl.kind, "input" | "output" | "inout") {
+            // Positional and `.*` connections do not spell the port.
+            found.extend(
+                self.bindings(symbol, None)
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .filter(|t| !t.doc.connections.contains_key(&t.at)),
+            );
+        }
+        // This file first, then the rest in order.
+        found.sort_by_key(|t| (t.uri != symbol.uri, t.uri, t.at));
+        found.dedup_by_key(|t| (t.uri, t.at));
+        explore::locations(&found)
     }
 
     fn query(&self, method: &str, params: &Value) -> Value {
@@ -382,7 +479,7 @@ impl Navigator {
         }
         if method == "vtcode/sidebar" {
             return match params["view"].as_str() {
-                Some("hierarchy") => self.hierarchy(uri, doc),
+                Some("hierarchy") => self.unit_list(),
                 Some("checks") => self.checks(uri, doc),
                 Some("clocks") => self.clocks(uri, doc),
                 Some("trace" | "flow" | "graph") => Value::Null,
@@ -421,7 +518,8 @@ impl Navigator {
                 Some("graph") => return self.network(uri, doc, token, params),
                 Some("trace") => return self.trace(uri, doc, token),
                 Some("flow") => return self.flow(uri, doc, token),
-                Some("checks" | "hierarchy" | "clocks") => return Value::Null,
+                Some("hierarchy") => return self.hierarchy(uri, doc, token, params),
+                Some("checks" | "clocks") => return Value::Null,
                 _ => {}
             }
         }
@@ -437,7 +535,7 @@ impl Navigator {
             && let Some(target) = self.include(uri, doc.text(i))
         {
             return match method {
-                "textDocument/definition" => file_location(target),
+                "textDocument/definition" | "textDocument/implementation" => file_location(target),
                 "textDocument/hover" => {
                     json!({"contents":format!("Include · {}\n{target}",filename(target)),
                         "vtcodeRows":[{"kind":"file","label":filename(target),"detail":"include"},
@@ -446,11 +544,16 @@ impl Navigator {
                 _ => Value::Null,
             };
         }
+        match method {
+            "textDocument/definition" => return self.definition(uri, doc, i),
+            "textDocument/implementation" => return self.implementations(uri, doc, i),
+            _ => {}
+        }
         let Some(symbol) = self.resolve(uri, doc, i) else {
             return Value::Null;
         };
         match method {
-            "textDocument/definition" | "textDocument/declaration" => symbol.location(),
+            "textDocument/declaration" => symbol.location(),
             "textDocument/hover" => self.symbol_hover(uri, doc, i, symbol),
             "vtcode/inspect" => self.inspect(symbol, uri, doc, i),
             "textDocument/references" => self.references(
@@ -503,9 +606,10 @@ impl LanguageServer for Navigator {
     fn request(&mut self, method: &str, params: &Value) -> Value {
         match method {
             "initialize" => {
+                self.demand.offer(params);
                 return json!({"capabilities":{
                     "textDocumentSync":2, "hoverProvider":true, "definitionProvider":true,
-                    "declarationProvider":true, "referencesProvider":true, "documentHighlightProvider":true,
+                    "declarationProvider":true, "implementationProvider":true, "referencesProvider":true, "documentHighlightProvider":true,
                     "documentLinkProvider":{}, "workspaceSymbolProvider":true,
                     "foldingRangeProvider":true, "inlayHintProvider":true, "completionProvider":{"triggerCharacters":["."]},
                     "semanticTokensProvider":{"legend":{"tokenTypes":features::TYPES,
@@ -525,6 +629,10 @@ impl LanguageServer for Navigator {
                 }
                 return Value::Null;
             }
+            "vtcode/searched" => {
+                self.demand.searched(params);
+                return Value::Null;
+            }
             "initialized" | "textDocument/didSave" => return Value::Null,
             _ => {}
         }
@@ -538,10 +646,21 @@ impl LanguageServer for Navigator {
         if std::mem::take(&mut self.relink_vhdl) {
             self.link_architectures();
         }
+        self.demand.begin(params["vtcodeFinal"] == true);
         if method == "workspace/symbol" {
-            return self.symbols(params["query"].as_str().unwrap_or_default());
+            let query = params["query"].as_str().unwrap_or_default();
+            if query.len() > 2 {
+                self.demand.want(Look::Text, query);
+            }
+            return match self.demand.take() {
+                Some(more) => more,
+                None => self.symbols(query),
+            };
         }
         let mut result = self.query(method, params);
+        if let Some(more) = self.demand.take() {
+            return more;
+        }
         if matches!(method, "vtcode/inspect" | "vtcode/sidebar")
             && let Some(rows) = result.as_array_mut()
         {

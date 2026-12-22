@@ -81,9 +81,9 @@ impl LanguageServer for Notes {
 ### Data flow and limits
 
 - The UI instance runs `vtcode_activate` as usual. The language instance reuses
-  compiled code but has separate memory and state. It has no host imports
-  available for use. Keep the index in the server struct. Do not call UI host
-  functions from this instance.
+  compiled code but has separate memory and state. Its only host import is
+  `language::fuel_remaining()`. Keep the index in the server struct. Do not
+  call UI host functions from this instance.
 - On `initialize`, return LSP capabilities for the methods you implement. The
   worker accepts request results and notifications in order. Return the result
   value only. Request IDs, cancellation and LSP decoding belong to VTCode.
@@ -103,6 +103,105 @@ impl LanguageServer for Notes {
   100,000 entries, depth 32, 8,192 files, 32 MiB total and 8 MiB per file.
   A worker has a 256 MiB memory limit and metered calls. Responses are limited
   to 2 MiB. Keep large results bounded.
+- Project settings such as `compile_commands.json` can be requested with
+  `"configFiles": ["compile_commands.json", "build/compile_commands.json"]`
+  in `languageServer`. Entries are paths relative to the workspace root and
+  to the selected source folder, at most 16, without wildcards or `..`.
+  They may be inside hidden or build folders. Existing files reach `update`
+  with `config: true` and no version, before the sources, and again when
+  they change. A deleted settings file receives `didClose`. Settings files
+  require `workspaceFiles`.
+- Every call is metered in fuel, roughly one unit per Wasm instruction.
+  Updates and ordinary queries get 250 million plus 900 per byte that may
+  need parsing. Workspace queries get 2.5 billion: references, rename,
+  implementation, call and type hierarchies, `workspace/symbol`,
+  `textDocument/diagnostic`, `vtcode/sidebar` and `vtcode/inspect`.
+  `language::fuel_remaining()` reads what is left of the current call.
+  Stop widening a search when it runs low and return partial results.
+  A query that traps, from running out of fuel or memory or from a panic,
+  is answered with an error. VTCode then rebuilds the provider from the
+  settings, open documents and workspace files it had sent, up to three
+  times per session. A trap during an update still stops the provider.
+- Return `"diagnosticProvider": {}` in the capabilities to publish
+  diagnostics. VTCode sends `textDocument/diagnostic` for each open document
+  after edits pause for 350 ms, the focused document first, and when sources
+  or settings change. Return `{"kind": "full", "items": [...]}` with LSP
+  diagnostics. Checking yields to new input, so keep it per document.
+- In remote workspaces the Wasm worker runs on the client. The headless
+  service discovers and reads sources within the remote workspace. It resolves
+  list entries with the host's path rules. The guest receives remote file URIs
+  and should return those same URIs for navigation.
+- A provider with `workspaceFiles` and sidebar views can opt into a native
+  source selector by adding `"sourceScope": { "fileListPatterns": ["*.f"] }`
+  to `languageServer`. The current source folder and its descendants form
+  the initial scope. The header shows the selected folder or list and file
+  count. Users can choose a workspace folder, explicitly select a file list,
+  or refresh. The host never selects a list by finding its filename.
+  Up to eight `*.suffix` patterns are supported. Lists are UTF-8 files of at
+  most 1 MiB with one source path per line. All normal workspace access and
+  source size limits apply. A chosen folder, a chosen list and list entries
+  may be inside hidden or build folders (`.bender`, `build`); a scan below a
+  chosen folder still skips them. Links are followed only when they resolve
+  inside the workspace, and dotfiles are never sources. Absolute entries and
+  typed paths may name the workspace through a link or, on Windows, in other
+  letter case; a remote host resolves them against its canonical root. List files are not sent to the language worker
+  as source documents. On scope changes the guest receives `didClose` for
+  departing sources and updates for incoming ones, including unsaved edits.
+  Omitting `sourceScope` preserves workspace-wide indexing. Add
+  `"defaultScope": "workspace"` to start from the whole workspace instead
+  of the open file's folder, as C and C++ need for headers kept elsewhere;
+  users can still narrow it to a folder or list.
+- A provider for large workspaces can index on demand: add
+  `"onDemand": true` to `sourceScope`. It then never receives a whole folder,
+  only the open documents, what they include directly and indirectly, and the
+  matching header or source of each. The host follows `#include` lines on the
+  machine that has the files, so a remote workspace needs one round trip for
+  a whole chain. The guest sees this in `initialize` as
+  `params.vtcode.onDemand` and gets:
+  - `vtcode/project {uri, settings}`: a project and the URIs of the settings
+    files that apply to it. Projects are found by build files such as
+    `Makefile`, `CMakeLists.txt` or `compile_commands.json`, then by folder
+    layout. A choice in the source picker takes precedence.
+  - `Update.project` and `Update.includes` with each source: where it belongs,
+    and what its include lines resolve to, each keyed with its opening `"` or
+    `<`. `vtcode/links {uri, project, includes}` sends the same for a source
+    whose text the guest already has.
+  - `compile_commands.json` reduced to its distinct sets of flags, as
+    `[{"directory", "arguments", "count"}]`.
+
+  When an answer needs more, return `language::needs(look, words)`, for
+  example `needs(Look::Definitions, &["parse_line".into()])`. The host searches
+  the text of the project's files for the words, sends the files that match,
+  calls `vtcode/searched {look, words, limited}` and repeats the request, at
+  most three times. `limited` means the search was cut off. After the last
+  try `params.vtcodeFinal` is true: answer with what is there.
+  `vtcode/searched {reset: true}` follows changes on disk: forget what was
+  searched. Do not ask for locals or for names whose definition is loaded.
+  Requests that follow the cursor search only once the cursor rests.
+- For VHDL, Verilog and SystemVerilog add `"hdl": true` to `sourceScope`
+  instead. It indexes on demand like `onDemand`, but hardware sources rarely
+  name each other's files, so `Look::Definitions` finds the modules,
+  packages, entities and interfaces of the given names anywhere in the
+  workspace, in either letter case, and `Look::Instances` finds the sources
+  that seem to instantiate them. One look can carry 512 names and a request
+  may repeat ten times, enough to walk down or up a deep design. A folder or
+  file list picked by the user is loaded as a whole, up to the size limits.
+- Locations returned for definition, declaration, implementation and
+  references requests may carry `vtcodeKind` (a row kind, such as `write` or
+  `instance`) and `vtcodeLine` (the source line). VTCode lists several
+  answers in a picker with these; without them it reads the lines itself.
+- Return `{"vtcodeError": "message"}` from a request to refuse it with an
+  explanation, for example a rename that could not reach every use.
+- Set `"sourceBrowser": true` on the sidebar view that lists indexed files
+  to give it a dedicated full-width Files row and native source pickers.
+  The host includes `sourceBrowser: true` in its sidebar and inspect requests
+  for this view. A manual selection may exclude the active editor file. Build
+  this view from the indexed documents even if the request URI is absent.
+  A user can select sources before opening a file. The worker starts with
+  the chosen sources and receives requests without `textDocument` or
+  `position` until an editor is available. Avoid assuming a current file.
+  Return an empty array when the index is empty. The host owns the source
+  label, count and path dialogs.
 - VTCode coalesces shared Rope snapshots between requests, computes changes
   off the UI thread, and skips cancelled queries before entering Wasm.
   Reuse parsed data across requests. Avoid rebuilding a workspace on an edit.
@@ -115,13 +214,45 @@ impl LanguageServer for Notes {
 
 ### Extension views in the sidebar
 
-Declare one or more `sidebarViews` with unique IDs. Open **Extension Views**
-from the activity bar or **View: Show Extension Views** from the palette.
-Click a tab or press Tab to switch views. A title such as `HDL · Trace` uses
-`Trace` as its tab label. Type to filter, use arrows to select, press Enter to
+Declare one or more `sidebarViews` with unique IDs. Every extension with
+sidebar views gets its own activity bar button, sidebar title and
+**View: Show …** command. Views of different extensions never share a tab row,
+and each extension keeps its selected view, filter, pin and scroll position
+while another one is open.
+
+```json
+"sidebar": { "icon": "RTL", "title": "RTL Navigator" }
+```
+
+Both fields are optional. `icon` is a symbol or short text of at most three
+cells. Text is easier to tell apart when many extensions are installed.
+Without it VTCode shortens the extension's name: `RTL Navigator` becomes `RTL`
+and `C/C++ Navigator` becomes `C++`. `title` defaults to the extension's name.
+Older VTCode releases ignore `sidebar`. Users can right-click the activity bar
+to hide a button. Buttons that do not fit move to its **⌄** menu.
+
+Click a tab or press Tab to switch views. Keep view titles short and leave out
+the extension's name: the sidebar already shows it. Type to filter, use arrows to select, press Enter to
 jump or fold, and press Esc to clear or return to the editor. Click **Pin** or
 press Space with an empty filter to hold a language view while navigating.
-Unpin to resume updates. Switching views clears the pin.
+Unpin to resume updates. Switching tabs clears the pin unless both views
+share their navigation trail.
+
+To organize related views, give them a shared `group` and an optional
+one-line `description`. Groups and their tabs appear in manifest order.
+The primary row remembers the last selected view in each group. Hover a
+tab to preview its description. Click the description or type to filter.
+In grouped views each search word can match the section, label or detail.
+Clearing a search restores the selection and scroll position.
+Without groups all views share a single tab row.
+
+```json
+"sidebarViews": [
+  {"id":"outline","title":"Outline","group":"Browse","description":"Declarations in this file"},
+  {"id":"uses","title":"Uses","group":"Explore","description":"Reads and writes","shareTrail":true},
+  {"id":"links","title":"Graph","group":"Explore","description":"Follow dependencies","sourceFirst":true,"shareTrail":true}
+]
+```
 
 Language providers return arrays of `language::Row` for `vtcode/sidebar`
 (document outline) and `vtcode/inspect` (cursor detail). Both receive
@@ -143,6 +274,21 @@ A numeric `meter` from 0 to 100 adds a small bar when the sidebar is wide enough
 ]
 ```
 
+For a source preview in grouped views the host uses the open editor buffer,
+including unsaved text. To preview a location in an unopened file, include
+`sourceLine` in the serialized row. Send the original line with indentation
+and without its line ending. UTF-16 offsets in `location.range` determine the
+highlight. The host ignores snippets over 1,024 bytes or containing control
+characters other than tabs. Without source text it shows the label and detail.
+Previewing a row triggers no file reads or provider requests.
+
+A root `vtcode/inspect` row can offer a direct shortcut to another inspect
+view of the same provider. For example, return
+`{"label":"2 writes · 1 read","kind":"reference","openView":"uses"}` without
+a location, navigation or command. Clicking the row or pressing Enter opens
+the target with the same document, position and pin, and clears the target
+filter. The host supplies the button caption from the destination title.
+
 ### Interactive navigation
 
 A language view can return a row with `navigation` from `vtcode/inspect`.
@@ -150,6 +296,12 @@ Click or Enter follows that link within the sidebar. The original source
 position stays fixed. An optional `location` remains available via F12 and
 the context menu. Opening source pins a navigable view. Explicit links
 continue to work while pinned.
+
+Set `"sourceFirst": true` on a view to give source locations consistent
+priority. For a row with both a location and navigation, clicking its name
+or pressing Enter opens source. The separate **Follow ›** or **‹ Back**
+control and Shift+Enter perform the in-panel navigation. Rows with only
+navigation still follow on Enter. The branch triangle always expands in place.
 
 ```json
 [
@@ -169,6 +321,14 @@ filter and supports 64 steps. Revalidate tokens after updates. The host
 never interprets tokens as commands, paths or URLs. A new cursor or document
 version starts a fresh trail when following the editor.
 
+To navigate between related tools without losing the current node, set
+`"shareTrail": true` on each participating inspect view in the same nonempty
+group. The views must belong to the same extension and language provider
+and accept the same `trail` and `expanded` tokens. Changing tabs requests
+the destination view with the original document and position, preserves
+the pin, and restores each tab’s selection and scroll position at that node.
+Each provider should revalidate tokens before resolving them.
+
 To expand a branch in place, set a unique `branch` string on an inspect row.
 Clicking its disclosure arrow or pressing Right requests the same trail with
 the branch key in `expanded`. Return the parent followed by its visible
@@ -184,8 +344,8 @@ Kinds include `focus`, `cycle`, `control`, `history`, `more`, `module`, `instanc
 `read`, `write`, `upstream`, `downstream`, `register`, `number`, `clock`,
 `info`, `success`, `warning` and `error`. For a styled hover,
 return standard LSP Hover `contents` plus an optional `vtcodeRows` array
-on the result object. The first ten rows provide a read-only presentation
-using `kind`, `label` and `detail`. Other clients can display `contents`.
+on the result object. The first twelve rows are shown using `kind`, `label`
+and `detail`. Clicking a row with a `location` opens it. Other clients can display `contents`.
 For source highlighting, use standard LSP semantic tokens so the active theme
 selects the text style.
 

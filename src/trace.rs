@@ -37,24 +37,7 @@ impl Document {
         if let Some(v) = &self.vhdl {
             return v.assignments.contains(&i);
         }
-        let mut next = i + 1;
-        while self.text(next) == "[" {
-            next = self.after(next);
-        }
-        match self.text(next) {
-            "=" => self.text(next + 1) != "=",
-            "+" | "-" | "&" | "|" | "^" => self.text(next + 1) == "=",
-            // A nonblocking assignment starts a statement. In a condition or
-            // on the right of an assignment this is a comparison instead.
-            "<" if self.text(next + 1) == "=" => {
-                i == 0
-                    || matches!(
-                        self.text(i - 1),
-                        ";" | "begin" | "else" | ")" | "always_comb" | "initial" | ":"
-                    )
-            }
-            _ => false,
-        }
+        self.assign_op(i).is_some()
     }
 
     pub(super) fn binding(&self, port: usize) -> &str {
@@ -114,8 +97,15 @@ pub(super) fn group(rows: &mut Vec<Row>, title: &str, items: Vec<Row>) {
 }
 
 impl Navigator {
-    fn port_map(&self, uri: &str, doc: &Document, ty: usize) -> Value {
-        let inst = &doc.decls[doc.types[&ty]];
+    fn port_map(&self, uri: &str, doc: &Document, ty: usize, at: usize) -> Value {
+        let slot = doc
+            .instances
+            .iter()
+            .position(|x| x.ty == ty && doc.text(doc.decls[x.decl].name) == doc.text(at))
+            .or_else(|| doc.instances.iter().position(|x| x.ty == ty))
+            .unwrap_or_default();
+        let place = &doc.instances[slot];
+        let inst = &doc.decls[place.decl];
         let module = self.global(uri, doc.text(ty));
         let mut rows = vec![
             row(
@@ -140,7 +130,7 @@ impl Navigator {
         }
         let mut entries = Vec::new();
         let mut params = Vec::new();
-        for port in ty..doc.instance_ends[&ty] {
+        for port in doc.connections_of(place) {
             if doc.connections.get(&port) != Some(&ty) {
                 continue;
             }
@@ -195,6 +185,65 @@ impl Navigator {
                 break;
             }
         }
+        let mut placed: Vec<_> = doc
+            .actuals()
+            .positional
+            .iter()
+            .filter(|(_, a)| a.instance == slot)
+            .collect();
+        placed.sort_unstable_by_key(|(i, _)| **i);
+        let placed = placed
+            .into_iter()
+            .take(1024)
+            .map(|(&i, actual)| {
+                let port = module.and_then(|m| self.port_at(m, actual.position));
+                let mut item = row(
+                    port.map_or("connection", |p| p.decl.kind),
+                    port.map_or_else(|| format!("#{}", actual.position + 1), |p| p.name().into()),
+                    doc.source[doc.tokens[i].start..doc.tokens[actual.end - 1].end].to_owned(),
+                    Some(location(uri, doc, i)),
+                );
+                if let Some(p) = port {
+                    item.actions
+                        .push(views::jump("Go to port declaration", p.location()));
+                }
+                item
+            })
+            .collect();
+        let mut implied = Vec::new();
+        if let Some(m) = module
+            && let Some((_, star)) = doc.actuals().wildcards.iter().find(|(s, _)| *s == slot)
+        {
+            let scope = m.doc.scope_at[m.decl.name];
+            for d in m.doc.decls.iter().filter(|d| d.scope == scope) {
+                let name = m.doc.text(d.name);
+                if !matches!(d.kind, "input" | "output" | "inout")
+                    || entries.iter().any(|r| r.label == name)
+                    || implied.len() >= 1024
+                {
+                    continue;
+                }
+                let net = doc
+                    .local(doc.scope_at[*star], name)
+                    .map(|n| location(uri, doc, doc.decls[n].name));
+                let detail = if net.is_some() {
+                    ".*"
+                } else {
+                    "no such signal"
+                };
+                let mut item = row(
+                    d.kind,
+                    name,
+                    detail,
+                    net.or_else(|| Some(location(uri, doc, *star))),
+                );
+                item.actions.push(views::jump(
+                    "Go to port declaration",
+                    location(m.uri, m.doc, d.name),
+                ));
+                implied.push(item);
+            }
+        }
         for (title, items) in [
             (
                 if doc.vhdl.is_some() {
@@ -205,6 +254,8 @@ impl Navigator {
                 params,
             ),
             ("Named ports", entries),
+            ("Ports by position", placed),
+            ("Implicit ports", implied),
         ] {
             if !items.is_empty() {
                 section(&mut rows, title, items.len());
@@ -212,67 +263,63 @@ impl Navigator {
             }
         }
         if rows.len() == 2 {
-            rows.push(row("info", "No named connections", "", None));
+            rows.push(row("info", "No connections", "", None));
         }
         finish(rows)
     }
 
     pub(super) fn parents(&self, symbol: Symbol<'_>, parent: Option<(&str, usize)>) -> Vec<Row> {
         let mut result = Vec::new();
-        let symbol = self.implementation(symbol);
-        let Some(owner) = symbol.owner() else {
-            return result;
-        };
-        for (uri, doc) in &self.docs {
-            if parent.is_some_and(|(file, _)| file != uri) {
-                continue;
-            }
-            for i in doc.candidates(symbol) {
-                let Some(&ty) = doc.connections.get(&i) else {
-                    continue;
+        for (target, inst) in self.bindings(symbol, parent) {
+            let explore::Target {
+                uri, doc, at: i, ..
+            } = target;
+            let named = doc.connections.contains_key(&i);
+            let expr = if named {
+                doc.binding(i).chars().take(96).collect::<String>()
+            } else if let Some(actual) = doc.actuals().positional.get(&i) {
+                doc.source[doc.tokens[i].start..doc.tokens[actual.end - 1].end].to_owned()
+            } else {
+                symbol.name().to_owned()
+            };
+            let expr = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if expr.is_empty() { "(open)" } else { &expr };
+            let mut binding = row(
+                "connection",
+                format!("{} · {label}", doc.text(inst.name)),
+                filename(uri),
+                Some(location(
+                    uri,
+                    doc,
+                    if named && matches!(doc.text(i + 1), "(" | "=>") && !expr.is_empty() {
+                        i + 2
+                    } else {
+                        i
+                    },
+                )),
+            );
+            let net = if named {
+                doc.simple_net(i)
+            } else {
+                let name = if doc.text(i) == "*" {
+                    symbol.name()
+                } else {
+                    doc.text(i)
                 };
-                if parent.is_some_and(|(_, instance)| instance != ty)
-                    || !doc.text(ty).eq_ignore_ascii_case(owner)
-                    || !self
-                        .member(uri, doc.text(ty), doc.text(i))
-                        .is_some_and(|s| std::ptr::eq(self.implementation(s).decl, symbol.decl))
-                {
-                    continue;
-                }
-                let inst = &doc.decls[doc.types[&ty]];
-                let expr = doc.binding(i).chars().take(96).collect::<String>();
-                let expr = expr.split_whitespace().collect::<Vec<_>>().join(" ");
-                let label = if expr.is_empty() { "(open)" } else { &expr };
-                let mut binding = row(
-                    "connection",
-                    format!("{} · {label}", doc.text(inst.name)),
-                    filename(uri),
-                    Some(location(
-                        uri,
-                        doc,
-                        if matches!(doc.text(i + 1), "(" | "=>") && !expr.is_empty() {
-                            i + 2
-                        } else {
-                            i
-                        },
-                    )),
-                );
-                if let Some(net) = doc.implicit_net(i) {
-                    binding.location = Some(location(uri, doc, net.name));
-                    binding
-                        .actions
-                        .push(views::jump("Go to instance wiring", location(uri, doc, i)));
-                } else if let Some(net) = doc.simple_net(i) {
-                    binding.actions.push(views::jump(
-                        "Go to parent signal",
-                        location(uri, doc, net.name),
-                    ));
-                }
-                result.push(binding);
-                if result.len() == PREVIEWS {
-                    break;
-                }
+                doc.local(doc.scope_at[i], name).map(|d| &doc.decls[d])
+            };
+            if let Some(net) = doc.implicit_net(i) {
+                binding.location = Some(location(uri, doc, net.name));
+                binding
+                    .actions
+                    .push(views::jump("Go to instance wiring", location(uri, doc, i)));
+            } else if let Some(net) = net {
+                binding.actions.push(views::jump(
+                    "Go to parent signal",
+                    location(uri, doc, net.name),
+                ));
             }
+            result.push(binding);
             if result.len() == PREVIEWS {
                 break;
             }
@@ -290,7 +337,7 @@ impl Navigator {
                     .and_then(|idx| doc.decls[idx].target)
             };
             if let Some(ty) = ty {
-                return self.port_map(uri, doc, ty);
+                return self.port_map(uri, doc, ty, i);
             }
         }
         let Some(s) = at.and_then(|i| self.resolve(uri, doc, i)) else {
@@ -304,12 +351,20 @@ impl Navigator {
 
     // Outline and Uses must agree, including implicit ports, shadowed names
     // and repeated reads in the same expression. Build no excerpts for counts.
-    fn local_uses<'a>(
+    pub(super) fn local_uses<'a>(
         &'a self,
         s: Symbol<'a>,
     ) -> impl Iterator<Item = (usize, &'static str, Option<Symbol<'a>>)> {
         let source = s.doc;
         let mut last_read = None;
+        let implied = self.wildcards(s).into_iter().map(|(star, _, port)| {
+            let kind = match port.decl.kind {
+                "output" => "write",
+                "input" => "read",
+                _ => "connection",
+            };
+            (star, kind, Some(port))
+        });
         source
             .hits(s.name())
             .into_iter()
@@ -327,7 +382,13 @@ impl Navigator {
                 } else if resolved
                     .is_some_and(|r| std::ptr::eq(self.implementation(r).decl, s.decl))
                 {
-                    self.connected(s.uri, source, i)
+                    self.connected(s.uri, source, i).or_else(|| {
+                        // An output also drives a field or part of a concatenation.
+                        let port = source.port_around(i).filter(|_| source.vhdl.is_none())?;
+                        let ty = source.connections[&port];
+                        self.member(s.uri, source.text(ty), source.text(port))
+                            .filter(|p| p.decl.kind == "output")
+                    })
                 } else {
                     return None;
                 };
@@ -347,6 +408,7 @@ impl Navigator {
                 }
                 Some((i, kind, peer))
             })
+            .chain(implied)
     }
 
     pub(super) fn use_summary(&self, symbol: Symbol<'_>) -> String {
@@ -390,6 +452,23 @@ impl Navigator {
         let mut clipped = false;
         if matches!(s.decl.kind, "input" | "output" | "inout" | "parameter") {
             group(&mut rows, "Parent connections", self.parents(s, parent));
+        }
+        if !flow::net(s.decl) {
+            let mut instances = Vec::new();
+            let mut uses = Vec::new();
+            for target in self.onward(s) {
+                if target.kind == "instance" {
+                    instances.push(target.row());
+                } else {
+                    uses.push(target.row());
+                }
+            }
+            if instances.is_empty() && uses.is_empty() {
+                rows.push(row("info", "Not used in this workspace", "", None));
+            }
+            group(&mut rows, "Instantiated by", instances);
+            group(&mut rows, "Used in", uses);
+            return finish(rows);
         }
         let s = self.implementation(s);
         let source = s.doc;
@@ -466,8 +545,9 @@ impl Navigator {
         let mut coverage = Vec::new();
         let mut omitted = Vec::new();
         let mut inputs = HashMap::new();
-        for inst in doc.decls.iter().filter(|d| d.kind == "instance") {
-            let ty = inst.target.unwrap();
+        for place in &doc.instances {
+            let inst = &doc.decls[place.decl];
+            let ty = place.ty;
             let name = doc.text(ty);
             let Some(module) = self.global(uri, name) else {
                 missing.push(issue("warning", ty, format!("Module {name}")));
@@ -478,7 +558,7 @@ impl Navigator {
             let fold = if doc.vhdl.is_some() { doc } else { module.doc };
             let mut connected = 0;
             let mut named = 0;
-            for i in ty..doc.instance_ends[&ty] {
+            for i in doc.connections_of(place) {
                 if doc.connections.get(&i) != Some(&ty) {
                     continue;
                 }
@@ -537,14 +617,14 @@ impl Navigator {
             }
             // Only report omissions for completed, explicitly named maps.
             // A wildcard or conditional can supply ports outside this list.
-            let end = doc.instance_ends[&ty];
+            let end = place.end;
             if named > 0
                 && !doc
                     .vhdl
                     .as_ref()
                     .is_some_and(|v| v.positional.contains(&ty))
                 && doc.text(end - 1) == ")"
-                && doc.text(end) == ";"
+                && matches!(doc.text(end), ";" | ",")
                 && !(inst.name..end)
                     .any(|i| doc.text(i) == "`" || (doc.text(i) == "." && doc.text(i + 1) == "*"))
             {
@@ -608,7 +688,12 @@ impl Navigator {
         let mut rows = vec![
             row("context", "Port issues", count.to_string(), None),
             row("file", filename(uri), "", None),
-            row("instance", "Instances", doc.types.len().to_string(), None),
+            row(
+                "instance",
+                "Instances",
+                doc.instances.len().to_string(),
+                None,
+            ),
             row("connection", "Named ports checked", ports.to_string(), None),
         ];
         if count == 0 {

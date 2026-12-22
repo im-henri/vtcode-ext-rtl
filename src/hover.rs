@@ -41,6 +41,17 @@ impl Card {
         self.rows
             .push(json!({"kind":kind,"label":label,"detail":detail}));
     }
+    /// A row that a click follows.
+    fn link(
+        &mut self,
+        kind: &str,
+        label: impl AsRef<str>,
+        detail: impl AsRef<str>,
+        location: Value,
+    ) {
+        self.add(kind, label, detail);
+        self.rows.last_mut().unwrap()["location"] = location;
+    }
     fn finish(self) -> Value {
         json!({"contents":{"kind":"plaintext","value":self.text},"vtcodeRows":self.rows})
     }
@@ -172,16 +183,19 @@ impl Navigator {
         let mut card = Card {
             rows: vec![
                 json!({"kind":s.decl.kind,"label":s.name(),"detail":header}),
-                json!({"kind":"code","label":signature}),
+                json!({"kind":"code","label":signature,"location":s.location()}),
             ],
             text: format!("{signature}\n{header}"),
         };
         if let Some(owner) = s.owner() {
-            card.add("module", owner, s.dialect());
+            let unit = s.doc.scopes[s.decl.scope].owner.unwrap();
+            let at = location(s.uri, s.doc, s.doc.decls[unit].name);
+            card.link("module", owner, s.dialect(), at);
         }
         if let (Some(p), Some(t)) = (binding, ty) {
-            let inst = &doc.decls[doc.types[&t]];
-            card.add("instance", doc.text(inst.name), "Instance");
+            let inst = doc.instance_at(t, i);
+            let site = location(uri, doc, inst.name);
+            card.link("instance", doc.text(inst.name), "Instance", site);
             let port = if formal {
                 Some(s)
             } else {
@@ -230,7 +244,7 @@ impl Navigator {
                     if let Some(w) = if formal { bound } else { expected } {
                         detail.push_str(&format!(" · {w}b"));
                     }
-                    card.add(kind, name, detail);
+                    card.link(kind, name, detail, other.location());
                 } else {
                     let detail = if kind == "parameter" {
                         "Override".to_owned()
@@ -277,13 +291,21 @@ impl Navigator {
             );
         }
         let implementation = self.implementation(s);
-        self.usage(implementation, &mut card);
+        // Where a value comes from or a module is used is worth a search only
+        // when the declaration itself is pointed at.
+        if s.uri == uri && s.decl.name == i {
+            self.origins(s, &mut card);
+        } else {
+            self.demand.quietly(|| self.origins(s, &mut card));
+        }
+        self.demand
+            .quietly(|| self.usage(implementation, &mut card));
         if let Some(note) = s.note() {
             card.add("reference", note, "");
         }
         let file = filename(s.uri);
         let line = s.doc.line(s.decl.name) + 1;
-        card.add(
+        card.link(
             "file",
             format!("{file}:{line}"),
             if s.owner().is_none() {
@@ -291,10 +313,48 @@ impl Navigator {
             } else {
                 "Declaration"
             },
+            s.location(),
         );
         let mut hover = card.finish();
         implementation.clock_hover(&mut hover);
         hover
+    }
+
+    /// The assignments of a net, the parents of an input, the instances of a
+    /// module: one click away.
+    fn origins(&self, s: Symbol<'_>, card: &mut Card) {
+        const SHOWN: usize = 2;
+        let (found, what) = match s.decl.kind {
+            "module" | "interface" => (self.onward(s), "instances"),
+            "signal" | "input" | "output" | "inout" => {
+                // Global clocks and resets have too many uses to sort here.
+                let inner = self.implementation(s);
+                if inner.doc.hits(s.name()).is_some_and(|h| h.len() > 512) {
+                    return;
+                }
+                (self.drivers(s), "drivers")
+            }
+            _ => return,
+        };
+        for target in found.iter().take(SHOWN) {
+            let mut r = target.row();
+            let kind = match (target.kind, s.decl.kind) {
+                ("instance", _) => "instance",
+                ("input", _) => "upstream",
+                _ => "write",
+            };
+            if kind == "upstream" {
+                r.label = compact(&r.label);
+            }
+            card.link(kind, r.label, r.detail, target.location());
+        }
+        if found.len() > SHOWN {
+            card.add(
+                "more",
+                format!("{} more {what}", found.len() - SHOWN),
+                "Ctrl+F12",
+            );
+        }
     }
 
     fn usage(&self, s: Symbol<'_>, card: &mut Card) {
