@@ -45,9 +45,8 @@ leaves.
 
 Files do not have to be opened or listed first. The files you open are
 indexed, and modules, packages and instances elsewhere in the workspace are
-found by name when you ask for them. This needs a VTCode version with
-on-demand hardware sources (after 0.25.0). Older versions index the current
-folder, and only find what is in it.
+found by name when you ask for them. This needs VTCode 0.26.0 or newer.
+Older versions index the current folder, and only find what is in it.
 
 ## See which files are active
 
